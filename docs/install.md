@@ -1150,14 +1150,12 @@ opt-in**: enable the server first, then the client:
 1. **Server:** set `capture_assistant = true` in the live
    `<data_dir>/config.toml` (or the service's configured TOML file), or set
    `AI_MEMORY_CAPTURE_ASSISTANT=true`, then restart `ai-memory serve`.
-2. **Client:** re-install the Claude Code (or Codex) hooks with the flag:
+2. **Client:** reinstall the hooks for your agent with the flag:
 
    ```bash
    ai-memory install-hooks --agent claude-code --capture-assistant --apply
-   # Codex is supported too — its Stop payload carries last_assistant_message:
    ai-memory install-hooks --agent codex --capture-assistant --apply
-   # Pi has no raw assistant field, so its extension funnels the reply through
-   # the native binary:
+   ai-memory install-hooks --agent opencode --capture-assistant --apply
    ai-memory install-hooks --agent pi --capture-assistant --apply
    ```
 
@@ -1166,9 +1164,11 @@ touches the spool or wire; the server re-scrubs with its `[sanitize]` patterns
 before storing. If either side is off, or the marker is malformed, the Stop
 stays empty. Re-running `install-hooks` without `--capture-assistant` preserves
 an existing opt-in. To remove it, run `ai-memory uninstall --only hooks
---apply --yes`, then reinstall without the flag. `--capture-assistant` is Claude Code, Codex,
-OpenCode 2 (`--agent opencode2`) and Pi on a native hook platform only; on any other agent or the script fallback the
-installer refuses it rather than enabling something that cannot take effect. Pi reaches the reply
+--apply --yes`, then reinstall without the flag. `--capture-assistant` supports
+Claude Code, Codex, OpenCode 2 (`--agent opencode`, or `--agent opencode2`
+without probing), and Pi (`--agent pi`)
+on native hook platforms. The installer rejects the flag for other agents or
+when using the compatibility scripts. Pi reaches the reply
 differently from the others — it has no raw assistant field, so its extension reads the final
 `role: "assistant"` message from the saved session and pipes it through the native `ai-memory hook`
 binary (never over the extension's own HTTP), which is the only path that runs the sanitizer.
@@ -2420,6 +2420,90 @@ Hermes home's `skills/` (`$HERMES_HOME`, else `%LOCALAPPDATA%\hermes` on
 Windows and `~/.hermes` elsewhere). No managed workstream
 (`ai-memory run hermes`) is claimed.
 
+#### Containerized Hermes (Docker Compose)
+
+Because Hermes executes each configured hook command directly inside its own
+process namespace (`shlex.split`, no shell), the `ai-memory` CLI binary must be
+present **inside the Hermes container** both when generating the snippet and on
+every runtime `/hook` call. The cleanest way is a multi-stage `COPY` in your
+Hermes image (or an init container populating a shared `/opt/ai-memory/bin`
+volume):
+
+```dockerfile
+# Hermes Dockerfile
+FROM nousresearch/hermes-agent:latest
+COPY --from=akitaonrails/ai-memory:latest /usr/local/bin/ai-memory /usr/local/bin/ai-memory
+```
+
+Point the Hermes service at the `ai-memory` service over the Compose network,
+allow the `ai-memory` service hostname through `AI_MEMORY_ALLOWED_HOSTS`, and
+mount the Hermes volume at the image's `HERMES_HOME` (`/opt/data`). Keep
+the client-side `AI_MEMORY_DATA_DIR` under that same writable volume so
+the agent settings and hook spool both survive container recreation.
+
+```yaml
+services:
+  ai-memory:
+    image: akitaonrails/ai-memory:latest
+    environment:
+      AI_MEMORY_AUTH_TOKEN: "${AI_MEMORY_AUTH_TOKEN}"
+      AI_MEMORY_ALLOWED_HOSTS: "localhost,127.0.0.1,::1,host.docker.internal,ai-memory"
+    volumes:
+      - ai-memory-data:/data
+
+  hermes:
+    build: ./hermes
+    command: ["gateway", "run"]
+    depends_on:
+      - ai-memory
+    environment:
+      AI_MEMORY_SERVER_URL: "http://ai-memory:49374"
+      AI_MEMORY_AUTH_TOKEN: "${AI_MEMORY_AUTH_TOKEN}"
+      AI_MEMORY_DATA_DIR: "/opt/data/ai-memory-client"
+    volumes:
+      - hermes-home:/opt/data
+      - ./my-repo:/workspace
+
+volumes:
+  ai-memory-data:
+  hermes-home:
+```
+
+Run `install-hooks --apply` (which persists `/opt/data/ai-memory-client/auth-token`
+with mode `0600` for both hooks and `mcp-bridge`, so the printed `hooks:` block
+omits `--auth-token` and Hermes's sanitized MCP environment still authenticates),
+`install-mcp`, and `install-skills` as the `hermes` user inside the container so
+the generated commands record `/usr/local/bin/ai-memory` and
+`http://ai-memory:49374`:
+
+```bash
+docker compose exec -u hermes hermes ai-memory install-hooks --agent hermes --apply
+docker compose exec -u hermes hermes ai-memory install-mcp --client hermes
+docker compose exec -u hermes hermes ai-memory install-skills --scope global --agent hermes
+```
+
+Paste the printed `hooks:` and `mcp_servers:` blocks into `/opt/data/config.yaml`
+and approve the hooks once (`hermes --accept-hooks chat` or
+`HERMES_ACCEPT_HOOKS=1`).
+
+**Remote-server scope and `ignore_paths` trade-offs in containers:**
+
+- **Explicit project scope:** Generic container mountpoints such as `/workspace`
+  or `/app` look identical across containers. Commit or mount an explicit
+  `.ai-memory.toml` (`workspace` + `project`) at the root of each mounted
+  checkout (or in `<Hermes home>/profiles/<name>/.ai-memory.toml` per gateway
+  profile) so checkouts without a git remote — or distinct repos mounted at
+  `/workspace` in separate containers — never collapse into a single
+  `workspace` project.
+- **Path filtering (`ignore_paths`):** `[capture] ignore_paths` in
+  `.ai-memory.toml` is enforced by the native `ai-memory hook` client inside
+  the Hermes container against the paths Hermes passes to its tools; the remote
+  `ai-memory` server container cannot inspect the Hermes container's
+  filesystem. Keep `[capture] ignore_paths` in the `.ai-memory.toml` mounted
+  inside the Hermes workspace (using repo-relative globs when the same checkout
+  is also opened on the host, and mirroring any home-relative exclusions in the
+  Hermes container's marker as well as on any host/server-side checkouts).
+
 ### OpenCode
 
 ```bash
@@ -3586,6 +3670,24 @@ Model ids use the `vendor/model` format, e.g. `qwen/qwen3.8-flash` or
 lists the current ids. Some models in that listing only support the Responses
 API, so pick one whose `supported_endpoints` includes `/v1/chat/completions`.
 This example configures the LLM only; configure embeddings separately.
+
+[Morse](https://trymorse.ai/inference) is an OpenAI-compatible LLM gateway and
+also uses the existing `openai-compat` provider. Create a key at
+https://console.trymorse.ai and pass it through the generic compatibility
+credential:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://inference.trymorse.ai/v1
+-e AI_MEMORY_LLM_MODEL=deepseek/deepseek-v4.1-flash
+-e LLM_API_KEY="$MORSE_API_KEY"
+```
+
+Model ids use the `vendor/model` format, e.g. `z-ai/glm-5.3` or
+`qwen/qwen3-coder`; `GET https://inference.trymorse.ai/v1/models` is public and
+lists the current ids. See the [Morse docs](https://trymorse.ai/inference/docs)
+for details. This example configures the LLM only; configure embeddings
+separately.
 
 OpenAI-compatible structured calls use the operation's JSON Schema by default:
 

@@ -1069,12 +1069,13 @@ dupla**: ative primeiro no servidor e depois no cliente:
 1. **Servidor:** defina `capture_assistant = true` no
    `<data_dir>/config.toml` ativo (ou no arquivo TOML configurado do serviço), ou defina
    `AI_MEMORY_CAPTURE_ASSISTANT=true`, reiniciando em seguida o `ai-memory serve`.
-2. **Cliente:** reinstale os hooks do Claude Code (ou Codex) com a flag:
+2. **Cliente:** reinstale os hooks do seu agente com a flag:
 
    ```bash
    ai-memory install-hooks --agent claude-code --capture-assistant --apply
-   # Codex is supported too — its Stop payload carries last_assistant_message:
    ai-memory install-hooks --agent codex --capture-assistant --apply
+   ai-memory install-hooks --agent opencode --capture-assistant --apply
+   ai-memory install-hooks --agent pi --capture-assistant --apply
    ```
 
 O cliente higieniza (padrões embutidos) e trunca o trecho antes que ele
@@ -1082,12 +1083,17 @@ toque o spool ou a rede; o servidor limpa novamente com seus padrões `[sanitize
 antes de armazenar. Se qualquer um dos lados estiver desligado, ou o marcador estiver malformado, o Stop
 permanece vazio. Executar novamente `install-hooks` sem `--capture-assistant` preserva
 uma opção já ativada. Para removê-la, execute `ai-memory uninstall --only hooks
---apply --yes` e reinstale sem a flag. `--capture-assistant` é aceito apenas para Claude Code, Codex e
-OpenCode 2 (`--agent opencode2`) em uma plataforma de hook nativa; em qualquer outro agente ou no fallback em script, o
-instalador o recusa em vez de ativar algo que não surtirá efeito. O texto do assistente é
-sensível em termos de privacidade. Leia as notas em `SECURITY.md` sobre o que ele pode conter e para onde
-ele flui (prompts de consolidação/revisão e para fora, para um provedor LLM em nuvem, se houver um
-configurado) antes de ativá-lo.
+--apply --yes` e reinstale sem a flag. `--capture-assistant` é aceito em plataformas de hooks
+nativas para Claude Code, Codex, OpenCode 2 (`--agent opencode`, ou `--agent opencode2`
+sem sondagem) e Pi (`--agent pi`).
+O instalador recusa a opção para outros agentes ou quando usa scripts de compatibilidade.
+O Pi obtém a resposta de forma diferente dos demais — ele não tem um campo bruto do
+assistente, então sua extensão lê a mensagem final `role: "assistant"` da sessão salva e
+a envia via pipe pelo binário nativo `ai-memory hook` (nunca pelo HTTP próprio da
+extensão), que é o único caminho que executa o sanitizador.
+O texto do assistente é sensível em termos de privacidade. Leia as notas em
+`SECURITY.md` sobre o que ele pode conter e onde é usado (prompts de consolidação e
+revisão, além do envio ao provedor LLM em nuvem quando configurado) antes de ativá-lo.
 
 A atualização do binário é suficiente para instalações nativas do Claude Code, e eventos
 pendentes em spool são drenados com o campo bruto removido também. O wrapper Docker
@@ -2318,8 +2324,95 @@ sob o `HERMES_HOME` de um perfil é visto apenas quando o comando é executado c
 Para MCP, `ai-memory install-mcp --client hermes` imprime uma entrada `mcp_servers:`
 para o mesmo arquivo (consulte [mcp-install.md](mcp-install.md#hermes-agent)). O Hermes
 não lê instruções de servidores MCP, portanto instale também as skills:
-`ai-memory install-skills --scope global --agent hermes` as grava em
-`~/.hermes/skills`. Nenhum workstream gerenciado (`ai-memory run hermes`) é reivindicado.
+`ai-memory install-skills --scope global --agent hermes` as grava no diretório
+`skills/` da home do Hermes (`$HERMES_HOME`, ou `%LOCALAPPDATA%\hermes` no
+Windows e `~/.hermes` nos demais sistemas). Nenhum workstream gerenciado
+(`ai-memory run hermes`) é reivindicado.
+
+#### Hermes em contêiner (Docker Compose)
+
+Como o Hermes executa cada comando de hook configurado diretamente em seu
+próprio namespace de processo (`shlex.split`, sem shell), o binário da CLI
+`ai-memory` precisa estar presente **dentro do contêiner do Hermes** tanto ao
+gerar o trecho quanto em cada chamada `/hook` em tempo de execução. A forma
+mais simples é um `COPY` multi-stage na imagem do Hermes (ou um contêiner de
+inicialização populando um volume compartilhado):
+
+```dockerfile
+# Dockerfile do Hermes
+FROM nousresearch/hermes-agent:latest
+COPY --from=akitaonrails/ai-memory:latest /usr/local/bin/ai-memory /usr/local/bin/ai-memory
+```
+
+Aponte o serviço do Hermes para o serviço `ai-memory` na rede do Compose,
+inclua o hostname `ai-memory` em `AI_MEMORY_ALLOWED_HOSTS` no servidor e
+monte o volume do Hermes no `HERMES_HOME` da imagem (`/opt/data`). Mantenha
+o `AI_MEMORY_DATA_DIR` do cliente nesse mesmo volume gravável para preservar
+a configuração do agente e o spool de hooks ao recriar o contêiner.
+
+```yaml
+services:
+  ai-memory:
+    image: akitaonrails/ai-memory:latest
+    environment:
+      AI_MEMORY_AUTH_TOKEN: "${AI_MEMORY_AUTH_TOKEN}"
+      AI_MEMORY_ALLOWED_HOSTS: "localhost,127.0.0.1,::1,host.docker.internal,ai-memory"
+    volumes:
+      - ai-memory-data:/data
+
+  hermes:
+    build: ./hermes
+    command: ["gateway", "run"]
+    depends_on:
+      - ai-memory
+    environment:
+      AI_MEMORY_SERVER_URL: "http://ai-memory:49374"
+      AI_MEMORY_AUTH_TOKEN: "${AI_MEMORY_AUTH_TOKEN}"
+      AI_MEMORY_DATA_DIR: "/opt/data/ai-memory-client"
+    volumes:
+      - hermes-home:/opt/data
+      - ./my-repo:/workspace
+
+volumes:
+  ai-memory-data:
+  hermes-home:
+```
+
+Execute `install-hooks --apply` (que persiste `/opt/data/ai-memory-client/auth-token`
+com permissão `0600` tanto para os hooks quanto para o `mcp-bridge`, de modo que
+o bloco `hooks:` impresso omita `--auth-token` e o ambiente MCP higienizado pelo
+Hermes continue autenticado), `install-mcp` e `install-skills` como o usuário
+`hermes` dentro do contêiner para que os comandos gerados registrem
+`/usr/local/bin/ai-memory` e `http://ai-memory:49374`:
+
+```bash
+docker compose exec -u hermes hermes ai-memory install-hooks --agent hermes --apply
+docker compose exec -u hermes hermes ai-memory install-mcp --client hermes
+docker compose exec -u hermes hermes ai-memory install-skills --scope global --agent hermes
+```
+
+Cole os blocos `hooks:` e `mcp_servers:` impressos em `/opt/data/config.yaml` e
+aprove os hooks uma vez (`hermes --accept-hooks chat` ou
+`HERMES_ACCEPT_HOOKS=1`).
+
+**Trade-offs de escopo em servidor remoto e `ignore_paths` em contêineres:**
+
+- **Escopo explícito de projeto:** Pontos de montagem genéricos como
+  `/workspace` ou `/app` são idênticos entre contêineres. Inclua um
+  `.ai-memory.toml` explícito (`workspace` + `project`) na raiz de cada
+  repositório montado (ou em `<Hermes home>/profiles/<name>/.ai-memory.toml`
+  por perfil de gateway) para que checkouts sem remote git — ou repositórios
+  distintos montados em `/workspace` — não colapsem em um único projeto
+  `workspace`.
+- **Filtragem de caminhos (`ignore_paths`):** `[capture] ignore_paths` no
+  `.ai-memory.toml` é avaliado localmente pelo cliente nativo `ai-memory hook`
+  dentro do contêiner do Hermes contra os caminhos vistos pelo Hermes; o
+  contêiner remoto do servidor `ai-memory` não inspeciona o sistema de arquivos
+  do Hermes. Mantenha `[capture] ignore_paths` no `.ai-memory.toml` visível
+  dentro do workspace do contêiner do Hermes (usando globs relativos ao
+  repositório quando o mesmo checkout também for aberto no host, e espelhando
+  quaisquer exclusões tanto na configuração visível ao contêiner do Hermes
+  quanto em checkouts locais do host/servidor).
 
 ### OpenCode
 
@@ -3067,6 +3160,18 @@ Claude exec com um `ai-memory.exe` real por padrão; o wrapper do Docker para Wi
 outros agentes de script-hook nativos do Windows por meio de comandos de fallback
 codificados em PowerShell `.ps1`.
 
+> **Suítes de segurança no Windows que reescrevem o tráfego de ferramentas de IA.**
+> Algumas suítes domésticas de segurança (como o recurso **Safe AI** do Norton 360,
+> além de produtos do mesmo fabricante como Avast e AVG) interceptam o tráfego de rede
+> de programas reconhecidos como ferramentas de IA — inclusive em `http://` puro — e
+> reescrevem respostas `Content-Length` de `POST /mcp` como `Transfer-Encoding: chunked`
+> sem enquadramento de chunks. Com isso, `ai-memory mcp-bridge`, `ai-memory call`,
+> `ai-memory setup` ou `ai-memory hook` falham com `Invalid chunk size line: missing size digit`,
+> mesmo quando `GET /healthz` e respostas vazias `202` de `POST /hook` continuam funcionando.
+> Uma exclusão de arquivo no antivírus para `ai-memory.exe` **não** desativa o **Safe AI**:
+> desligue o **Safe AI** para o aplicativo de IA na aba de ferramentas protegidas e reinicie
+> o agente. Consulte [`docs/windows.md`](windows.md#security-suites-that-rewrite-ai-tool-traffic).
+
 Quando executado a partir do fonte, `install-hooks` encontra os scripts empacotados no
 `hooks/` do repositório automaticamente. Arquivos compactados de release extraídos também
 descobrem automaticamente o pacote irmão `hooks/` ao lado do binário `ai-memory`:
@@ -3444,6 +3549,58 @@ Ids de modelo usam o formato `provider/model`, por exemplo `anthropic/claude-son
 ids atuais. Chaves são criadas no
 [console do FutureInfra](https://futureinfra.ai/console/?screen=ai-router). Este
 exemplo configura apenas o LLM; configure embeddings separadamente.
+
+O [Standard Compute](https://standardcompute.com) é um gateway de LLM compatível
+com a OpenAI e também usa o provedor `openai-compat` existente. Informe uma
+chave de API do Standard Compute:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://api.stdcmpt.com/v1
+-e AI_MEMORY_LLM_MODEL=standardcompute
+-e LLM_API_KEY="$STANDARDCOMPUTE_API_KEY"
+```
+
+O id de modelo `standardcompute` é roteado: cada requisição segue para um modelo
+capaz dentre os que você habilitou. Para fixar um modelo específico, use um id de
+`GET https://api.stdcmpt.com/v1/models`. Consulte a
+[documentação do Standard Compute](https://docs.standardcompute.com) para detalhes.
+Este exemplo configura apenas o LLM; configure embeddings separadamente.
+
+O [LLMTR](https://llmtr.com) é um gateway pré-pago de LLM compatível com a OpenAI
+e também usa o provedor `openai-compat` existente. Crie uma chave em
+https://llmtr.com/dashboard/keys e passe-a pela credencial genérica de
+compatibilidade:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://llmtr.com/v1
+-e AI_MEMORY_LLM_MODEL=qwen/qwen3.8-flash
+-e LLM_API_KEY="$LLMTR_API_KEY"
+```
+
+Ids de modelo usam o formato `vendor/model`, por exemplo `qwen/qwen3.8-flash` ou
+`anthropic/claude-sonnet-5.5`; `GET https://llmtr.com/v1/models` é público e lista
+os ids atuais. Alguns modelos dessa listagem suportam apenas a API Responses,
+portanto escolha um cujo `supported_endpoints` inclua `/v1/chat/completions`.
+Este exemplo configura apenas o LLM; configure embeddings separadamente.
+
+O [Morse](https://trymorse.ai/inference) é um gateway de LLM compatível com a
+OpenAI e também usa o provedor `openai-compat` existente. Crie uma chave em
+https://console.trymorse.ai e passe-a pela credencial genérica de compatibilidade:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://inference.trymorse.ai/v1
+-e AI_MEMORY_LLM_MODEL=deepseek/deepseek-v4.1-flash
+-e LLM_API_KEY="$MORSE_API_KEY"
+```
+
+Ids de modelo usam o formato `vendor/model`, por exemplo `z-ai/glm-5.3` ou
+`qwen/qwen3-coder`; `GET https://inference.trymorse.ai/v1/models` é público e
+lista os ids atuais. Consulte a [documentação do Morse](https://trymorse.ai/inference/docs)
+para detalhes. Este exemplo configura apenas o LLM; configure embeddings
+separadamente.
 
 Chamadas estruturadas compatíveis com OpenAI usam o JSON Schema da operação por padrão:
 

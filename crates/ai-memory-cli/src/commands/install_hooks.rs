@@ -2785,11 +2785,15 @@ fn overlay_kiro_cli_event_hooks(
 /// Stop sanitizer. Any other agent or a script-fallback
 /// platform cannot honor the opt-in, so the installer bails instead of enabling
 /// it silently.
-fn capture_assistant_allowed(agent: AgentChoice) -> bool {
+fn capture_assistant_agent_supported(agent: AgentChoice) -> bool {
     matches!(
         agent,
         AgentChoice::ClaudeCode | AgentChoice::Codex | AgentChoice::OpenCode2 | AgentChoice::Pi
-    ) && local_hook_policy_v1_supported()
+    )
+}
+
+fn capture_assistant_allowed(agent: AgentChoice) -> bool {
+    capture_assistant_agent_supported(agent) && local_hook_policy_v1_supported()
 }
 
 fn prompt_capture_options_allowed(agent: AgentChoice) -> bool {
@@ -9998,9 +10002,10 @@ fn write_private_dsh_config(path: &Path, content: &[u8]) -> Result<()> {
 }
 
 /// The Cordis patch-list fragment that mounts the
-/// `@deepseek-ai/dsh-hooks-claude-code` bridge with `configPath` pointing at
-/// the generated `hooks.json` in `command_dir`. Shared by `install-hooks`
-/// and `setup-agent`.
+/// `@deepseek-ai/dsh-hooks-claude-code` bridge (installed into the DSH profile
+/// alongside its required `@deepseek-ai/dsh-hook-protocol@<dsh-version>` peer
+/// dependency) with `configPath` pointing at the generated `hooks.json` in
+/// `command_dir`. Shared by `install-hooks` and `setup-agent`.
 pub(crate) fn dsh_bridge_patch_fragment(command_dir: &Path) -> String {
     let config_path = command_dir.join("hooks.json");
     // The bridge is a Node plugin that reads this path with
@@ -10013,9 +10018,15 @@ pub(crate) fn dsh_bridge_patch_fragment(command_dir: &Path) -> String {
         super::path_util::strip_windows_verbatim_prefix(&config_path.to_string_lossy())
             .into_owned();
     let mut out = String::new();
-    out.push_str("# DeepSeek Harness (DSH) - merge the entry below into the DSH\n");
-    out.push_str("# profile patch at $DSH_HOME/profiles/<profile>/cordis.patch.yml,\n");
-    out.push_str("# then reload or restart the profile (the web profile reloads live).\n");
+    out.push_str("# DeepSeek Harness (DSH) - install the bridge and its required\n");
+    out.push_str("# peer dependency into the profile first (pinning both to your\n");
+    out.push_str("# installed DSH version or @next):\n");
+    out.push_str("#   dsh plugin --profile <profile> add \\\n");
+    out.push_str("#     @deepseek-ai/dsh-hooks-claude-code@<dsh-version> \\\n");
+    out.push_str("#     @deepseek-ai/dsh-hook-protocol@<dsh-version>\n");
+    out.push_str("# Then merge the entry below into the DSH profile patch at\n");
+    out.push_str("# $DSH_HOME/profiles/<profile>/cordis.patch.yml and reload or\n");
+    out.push_str("# restart the profile (the web profile reloads live).\n");
     out.push_str("#\n");
     out.push_str("# The bridge runs the staged ai-memory hooks; a new top-level\n");
     out.push_str("# - insert: item is fine - patch row order carries no load semantics.\n");
@@ -10549,6 +10560,74 @@ mod tests {
             capture_assistant_allowed(Pi),
             local_hook_policy_v1_supported()
         );
+    }
+
+    #[test]
+    fn capture_assistant_supported_agents_stay_in_sync_across_locales_and_help() {
+        use clap::{CommandFactory as _, ValueEnum as _};
+
+        let clap_cmd = crate::cli::Cli::command();
+        let install_hooks_cmd = clap_cmd
+            .find_subcommand("install-hooks")
+            .expect("install-hooks subcommand");
+        let clap_help = install_hooks_cmd
+            .get_arguments()
+            .find(|arg| arg.get_id() == "capture_assistant")
+            .and_then(|arg| arg.get_long_help().or_else(|| arg.get_help()))
+            .expect("--capture-assistant help")
+            .to_string();
+
+        for &agent in AgentChoice::value_variants() {
+            if !capture_assistant_agent_supported(agent) {
+                assert!(
+                    !capture_assistant_allowed(agent),
+                    "{agent:?} must be rejected by capture_assistant_allowed"
+                );
+                continue;
+            }
+            if local_hook_policy_v1_supported() {
+                assert!(capture_assistant_allowed(agent));
+            }
+            let cli_value = agent
+                .to_possible_value()
+                .expect("AgentChoice possible value")
+                .get_name()
+                .to_owned();
+            let display_name = match agent {
+                AgentChoice::ClaudeCode => "Claude Code",
+                AgentChoice::Codex => "Codex",
+                AgentChoice::OpenCode2 => "OpenCode 2",
+                AgentChoice::Pi => "Pi",
+                other => panic!(
+                    "update capture_assistant locale/help sync contract for newly supported {other:?}"
+                ),
+            };
+            assert!(
+                clap_help.contains(display_name),
+                "cli.rs --capture-assistant docstring missing {display_name}: {clap_help}"
+            );
+
+            for &language in ai_memory_core::i18n::Language::ALL {
+                let i18n = ai_memory_core::i18n::Localizer::new(language);
+                let rejection = i18n.text(
+                    "cli-install-hooks-capture-assistant-requires-agent-claude-code-codex-or-opencode2-on-a-native",
+                );
+                let has_cli_token = rejection
+                    .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-'))
+                    .any(|token| token == cli_value);
+                assert!(
+                    has_cli_token,
+                    "{language:?} cli.ftl rejection missing --agent `{cli_value}`: {rejection}"
+                );
+
+                let localized_help =
+                    i18n.text("cli-help-root-install-hooks-capture-assistant-help");
+                assert!(
+                    localized_help.contains(display_name),
+                    "{language:?} cli-help.ftl missing `{display_name}`: {localized_help}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -12562,6 +12641,7 @@ command = "AI_MEMORY_HOOK_URL=http://h AI_MEMORY_PROJECT_STRATEGY=repo-root /x/a
         assert!(out.contains("- insert:\n"));
         assert!(out.contains("    - id: ai-memory-hooks\n"));
         assert!(out.contains("name: '@deepseek-ai/dsh-hooks-claude-code'"));
+        assert!(out.contains("@deepseek-ai/dsh-hook-protocol@<dsh-version>"));
         // A path with spaces must stay a single quoted YAML scalar (the
         // separator follows the host platform, hence Path::join).
         let expected = Path::new("/tmp/ai memory/hooks/dsh")

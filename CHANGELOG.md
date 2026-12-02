@@ -11,6 +11,217 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Stopped `memory_read_page` and `memory_patch_page` from reading a line that
+  opens with inline code, such as ```` ```npm ci``` installs deps. ````, as a
+  code fence. The fence never closed, so every later heading vanished from the
+  page's `sections`, an edit naming one failed with `anchor not found`, and a
+  `replace_section` on the heading above it also deleted every section after
+  it. A backtick fence's info string cannot contain a backtick, the rule the
+  other fence scanners already follow. (#2607)
+
+- Made the document importer fail closed when PDF, DOCX, PPTX, or XLSX files
+  contain only synthesized headings, separator-only footnote XML, whitespace, or
+  stripped control characters rather than extractable text, and report the OCR
+  hint for image-only PDFs while preserving page, slide, and sheet ordering on
+  mixed documents. (#2611)
+
+- Reduced OKF export memory use by validating and archiving one wiki page at a
+  time in the temporary bundle. (#2613)
+
+- Fixed the Bash and PowerShell Docker wrappers reporting a missing archive
+  when `backup-agents` found no assets to back up. Genuine archive delivery
+  failures still report an error. (#2610, #2616)
+
+- Added an actionable diagnostic across `ai-memory mcp-bridge`, `ai-memory call`,
+  and `ai-memory setup` when a local HTTP filter rewrites `/mcp` responses as
+  malformed `Transfer-Encoding: chunked` (`Invalid chunk size line`), naming
+  Norton 360 **Safe AI** / Avast / AVG on Windows and clarifying that an
+  antivirus file exclusion on `ai-memory.exe` does not disable **Safe AI**. (#2605)
+
+- Forced UTF-8 without BOM on PowerShell hook stdout (`Write-AiMemoryStdout` +
+  `[Console]::OutputEncoding`), aligned `Invoke-AiMemoryDrainSpool` to
+  `application/json; charset=utf-8`, and replaced raw BOM bytes in marker
+  regexes with `\uFEFF` so non-ASCII handoffs and briefings never emit CP850
+  substitution bytes (`0x1A`) or invalid UTF-8 JSON on Windows. (#2617)
+
+- Kept automated hook bursts from symlinked worktrees on one slow or privacy-blocked external disk from exhausting all four `CwdProbes` slots and stalling unrelated repositories: `CwdProbes` now serializes external mounts and macOS TCC folders behind a single per-root gate resolved via non-following local prefix symlinks without stat'ing inside the external root first, applies a bounded 10-second timeout cooldown that clears as soon as a slow probe finishes, reports in-flight paths distinctly when a probe cannot start, folds cold linked-worktree discovery and canonical dual-key `project_cache` population into one probe, and continues draining `/hook/batch` spool chunks past a `failed_index` item within the pass budget. (#2618)
+
+## [3.6.7] - 2026-12-01
+
+### Fixed
+
+- Corrected the MCP tool count in `docs/ARCHITECTURE.md` to 27 and added `scripts/check-tool-count.sh` to the changelog CI job, so the documented counts cannot drift from the registered `#[tool(` handlers again. (#2597)
+
+- Made `check-changelog-frozen.sh` and `check-migrations-immutable.sh` fail when their base ref cannot be resolved instead of skipping green; `--allow-missing-base` keeps the deliberate fork or shallow-clone case. `tests/check_frozen_gates.sh` covers both gates, including a real edited released section and an edited shipped migration. (#2598)
+
+- Added `scripts/check-config-docs.py` (with unit tests in `tests/test_check_config_docs.py`) to the changelog CI job so every shipped and commented config key in `ai-memory-cli` and `config.default.toml` stays documented in `docs/config-properties.md`. (#2599)
+
+- Corrected the Hermes Compose recipe to use the published image and persist
+  the active Hermes home and ai-memory hook spool across container recreation.
+  (#2183, #2583)
+
+- Fixed the secret scrubbers in `ai-memory-core` and `ai-memory-client` letting
+  Rails' and Phoenix's `secret_key_base` reach storage or local spools
+  verbatim. The name ends in `_BASE`, a suffix no environment-variable rule
+  accepts, so `SECRET_KEY_BASE=…` in a `.env` file, `SECRET_KEY_BASE: …` in
+  `heroku config` output, `secret_key_base: …` in decrypted Rails credentials,
+  a Phoenix endpoint's `secret_key_base: "…"`, single-quoted assignments, and
+  Ruby/Elixir `=>` map entries were stored intact, although both frameworks
+  derive their cookie keys from it. Each form is now redacted, while Rails'
+  `SECRET_KEY_BASE_DUMMY=1` build flag stays as written. (#2589, #2590)
+
+- Refused a symlinked or otherwise non-regular file in every managed-transcript reader, not only the primary read: the cursor prefix hash, the Claude background and continuation probes, the Codex export reopen, the Kimi/Kiro/KiroV3/Grok metadata headers, the Command Code and Copilot headers, and the Antigravity history fallback now share the opener from #2351. A non-regular header reads as absent, so one planted link cannot abort adapter discovery. (#2594)
+
+- Forwarded `AI_MEMORY_SESSION_ORIGIN=automation` from the PowerShell hook bundle, matching the native hook and the POSIX bundle, so a Windows orchestrator-launched session's generated prompts are not harvested into the cross-project profile (#2180, #2595).
+
+- Warned before `ai-memory-wikisync` and `ai-memory-importer` send a bearer token over plain http to a non-loopback host, matching the relay. Loopback and https stay silent. (#2596)
+
+- Loaded the web search scope selector from readable project names without
+  recomputing activity statistics for every project on each search. (#2585)
+
+- Preserved the restored version's `trust_class` provenance across MCP
+  `memory_restore_page` and `/admin/restore-page` (`ai-memory restore-page`),
+  with a non-escalating `model_generated` and deleted-lineage floor when a git
+  checkpoint has no surviving `pages` row, so restoring a `tool_result` or
+  unindexed checkpoint cannot launder provenance to `operator_authored` and
+  restoring an `operator_authored` version rolls back cleanly. (#2600)
+
+- Mounted external host archive parent directories at `/host-archive` (`:ro`
+  for `restore` and `restore-agents`) across `backup`, `backup-agents`,
+  `export-okf`, `restore` and `restore-agents` in `bin/ai-memory` and
+  `bin/ai-memory.ps1`, added `export-okf` to `bin/ai-memory`'s host-file UID
+  and SELinux handling, and verified after container exit that non-`/data`
+  archive writes materialize a non-empty file on the host instead of vanishing
+  inside the disposable `--rm` container or a remote `DOCKER_HOST`. (#2582)
+
+- Forwarded the OMP, Cline, Prime Agent and Hermes config relocation variables
+  (`OMP_PROFILE`, `PI_PROFILE`, `PI_CODING_AGENT_DIR`, `PI_CONFIG_DIR`,
+  `CLINE_MCP_SETTINGS_PATH`, `PRIME_AGENT_CODING_AGENT_DIR` and
+  `HERMES_DATA_DIR_SUFFIX`) through the POSIX and PowerShell container
+  wrappers, and translated `$HOME`-rooted relocation paths to `/host-home/...`
+  in `bin/ai-memory.ps1`. `install-mcp`, `setup-agent`, `install-skills`,
+  `doctor` and `uninstall` run in the helper container, so through the wrapper
+  `OMP_PROFILE=work ai-memory install-mcp --client omp --apply` wrote the
+  default profile's `mcp.json`, Windows `C:\Users\...` relocation paths missed
+  `/host-home`, and `uninstall` searched the default paths instead of the
+  relocated ones. (#2592, #2593)
+
+- Resolved Homebrew keg paths (`<prefix>/Cellar/ai-memory/<version>/libexec/ai-memory`)
+  through `<prefix>/opt/ai-memory/libexec/ai-memory` when rendering native
+  agent hooks and `mcp-bridge` entries (`install-hooks`, `install-mcp`, `setup`,
+  `setup-agent` and `run` auto-wire), matched custom `$HOMEBREW_PREFIX` Cellar
+  installs in `ai-memory upgrade`'s package-managed guard, and added Linuxbrew's
+  `/home/linuxbrew/.linuxbrew/bin/ai-memory` to the plugin hook launcher's GUI
+  `PATH` fallback so `brew upgrade ai-memory` and `brew cleanup` no longer
+  leave hooks pointing at deleted Cellar paths. (#2591)
+
+- Listed Pi among the agents that support `install-hooks --capture-assistant`
+  in CLI help, installer errors, configuration templates, and the installation
+  and architecture guides. (#2240, #2584)
+
+- Updated the Debian `bookworm-slim` container runtime digest, pinned CI GitHub Actions (`cargo-deny-action`, `codeql-action`, `install-nix-action`, `rust-cache`), and `ai-memory-ts`'s TypeDoc dev `minimatch` override to `11.0.10` (`GHSA-cf2h-pxjq-68xw`). (#2575, #2576, #2577, #2578, #2579, #2580)
+
+## [3.6.6] - 2026-12-01
+
+### Fixed
+
+- Stopped the session recap from saying `Earlier rows of this window were not
+  read` when the window held exactly the 400 rows one recap reads. The recap
+  now compares the rows it read with the session's total, so the note appears
+  only when older rows exist. (#2559)
+
+- Stopped the profile harvester from stalling under `[profile] harvest_prompts
+  = "interactive"` when one batch of prompts came only from automation
+  sessions. The batch window is now counted over the prompts the filter keeps,
+  so the harvest mark moves on and later interactive prompts are read. (#2560)
+
+- Kept the ending of a long Cline prompt. The native hook's client cap, which
+  keeps the beginning and ending of a long prompt, did not look inside
+  Cline's `userPromptSubmit.prompt`, so the server cut the prompt to its
+  beginning and a trailing correction was lost. (#2562)
+
+- Validated the scope of a `/api/v1/search` request before answering a blank
+  `q`. A blank query with only `workspace` or only `project`, with more than
+  25 `scopes`, or with an unknown project answered `200 []`; it now gets the
+  same `400` or `404` as a request with a search term. A blank query with a
+  valid scope, or none, still answers `200 []`. (#2563)
+
+- Stopped `ai-memory uninstall` from pruning pre-existing empty hook groups,
+  untouched empty event arrays, or untouched empty parent hook maps (`hooks`,
+  `ai-memory`) across JSON hook configs, ZCode, Kiro CLI v2, and Antigravity
+  when removing ai-memory's own hooks. Only groups, events, and maps emptied by
+  the withdrawal are removed. (#2561)
+
+- Preserved the fallback IDs of newly starting Devin and ZCode sessions
+  during concurrent `finalize-session` cleanup, using atomic session-ID writes
+  and whitespace/CRLF-tolerant retirement checks across the native, shell, and
+  PowerShell hook bundles. (#2568)
+
+- Added service-neutral endpoint and proxy guidance when managed launches fail
+  against an unexpected HTTP service (including bound-project checkouts hitting
+  a foreign `404`), shared non-JSON response diagnostics across `GET`, `PATCH`,
+  and `POST` CLI requests, and prevented blank HTTP error bodies from leaving a
+  dangling colon. (#2572)
+
+- Fixed the secret scrubber in both `ai-memory-core` and `ai-memory-client`
+  letting GitLab (including GitLab 17.4+ dot-segmented routable tokens), npm
+  and PyPI tokens reach storage verbatim when passed on a command line (`glab
+  auth login --token`, `uv publish --token`, `poetry config pypi-token.pypi`,
+  `npm token revoke`), pasted into a prompt or written after a short `token:`
+  key. GitLab's documented token prefixes (`glpat-`, `gldt-`, `glrt-`,
+  `glcbt-` and the rest, except `glimt-`), npm `npm_` tokens and PyPI
+  `pypi-AgE…` tokens are now redacted as `gitlab_token`, `npm_token` and
+  `pypi_token` (and `[REDACTED CREDENTIAL]` in the client scrub). A
+  `Private-Token:` header, an `_authToken=` line or a `password =` line holding
+  a single cleanly redacted token keeps its key and specific marker, while
+  Tier-3 `auth_header` and bare `token` rules now redact composite values that
+  leave unredacted prefix or suffix bytes around a Tier-2 marker. (#2556, #2557)
+
+- Followed a redirect when downloading the local embedding model only when it stays on HTTPS, so the host's CDN hop keeps working while an `http` downgrade is refused. Every downloaded file is still checked against its pinned SHA-256 before the atomic rename. ([#2535](https://github.com/akitaonrails/ai-memory/pull/2535))
+
+- Documented Morse as an endpoint for the existing `openai-compat` provider.
+  (#2574)
+
+- Clarified why live Antigravity capture deliberately reads user prompts
+  exclusively from `transcriptPath` (`USER_INPUT` steps keyed by `step_index`,
+  preserving `operator_authored` `[profile]` provenance and per-step
+  deduplication) even when newer hook payloads include `lastUserInput`. (#2523)
+
+- Documented how to wire containerized Hermes Agent deployments (Docker
+  Compose) to `ai-memory`, including staging the `ai-memory` CLI binary inside
+  the Hermes image, persisting `~/.hermes` and the hook spool, and configuring
+  explicit `.ai-memory.toml` project scope and `[capture] ignore_paths` across
+  container mounts. (#2183)
+
+- Synced the `dsh` manual-bridge header emitted by `ai-memory install-hooks
+  --agent dsh` and `ai-memory setup-agent dsh` to include the required
+  `@deepseek-ai/dsh-hook-protocol@<dsh-version>` peer package alongside
+  `@deepseek-ai/dsh-hooks-claude-code@<dsh-version>`. (#2425)
+
+- Supported `scope: "profile"` in `memory_read_page` for both `path` and
+  `query` modes, authorizing reads with `ProjectAccess::Read` so non-root
+  operators can read shared team profiles (`[profile] share = "global"` or
+  `"workspace"`), enforcing `PRIVATE_PROFILE_NEEDS_USER` when `[profile] share =
+  "user"` has no database user, and constraining `query` mode to `profile/` so
+  non-profile pages in `default/_global` are not returned. (#2564)
+
+### Security
+
+- Updated `zip` to 9.9.0 in both the root workspace and `ai-memory-importer`
+  to remediate `zip-rs/zip2` security advisories, updated the Candle crates to
+  0.11.1 (removing the temporary `zip` git pin), and aligned `tokenizers` on
+  0.23 across the workspace. (#2573)
+
+- Isolated private per-operator profile scopes (`_profile.<user_id>`) from
+  non-root trusted-proxy callers (`ScopeCaller::ProxyUser`) across cross-project
+  MCP reads (`memory_query` global/scopes, `memory_recent`, `memory_read_page`
+  `related_walk`), `/api/v1/*`, `/web/*`, and `GET /recap`, refusing direct
+  reads with `403` and excluding `_profile.*` from search, recent, link-graph,
+  workspace, and project listings while preserving shared-scope and ordinary
+  project access. (#2564, GHSA-v4vw-rf7v-cxgf)
+
 ## [3.6.5] - 2026-11-28
 
 ### Security
@@ -6594,7 +6805,9 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.6.5...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.6.7...HEAD
+[3.6.7]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.7
+[3.6.6]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.6
 [3.6.5]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.5
 [3.6.4]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.4
 [3.6.3]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.3
