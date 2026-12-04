@@ -18,7 +18,7 @@ use ai_memory_core::{
     IdentityKey, MANAGED_WORKSTREAM_PACKET_MARKER, ManagedRunId, MidSessionRouting, NewHandoff,
     NewObservation, NewSession, NewSessionUsage, ObservationKind, PageId, PagePath, ProjectId,
     Sanitized, Sanitizer, SessionId, WorkspaceId, WorkstreamEvent, WorkstreamEventKind,
-    truncate_utf8_bytes,
+    truncate_utf8_bytes, truncate_utf8_bytes_head_tail, truncate_utf8_bytes_head_tail_around,
 };
 use ai_memory_store::{
     HookSessionAdmission, IngestObservationOutcome, InterruptedSessionCandidate, ObservationOrder,
@@ -711,7 +711,11 @@ impl CwdProbes {
 
     /// Test helper mirroring [`Self::run_with_home`]'s off-worker root-bucket
     /// classification without running a probe body.
-    #[cfg(test)]
+    ///
+    /// Gated to `unix` to match its only caller (a `#[cfg(unix)]` symlink test):
+    /// under a bare `#[cfg(test)]` it is dead code on Windows, which the
+    /// deny-warnings cross-build rejects.
+    #[cfg(all(test, unix))]
     async fn resolve_root_bucket(&self, cwd: &str, home_dir: Option<&str>) -> Option<String> {
         let effective_home = home_dir
             .filter(|s| !s.is_empty())
@@ -1616,6 +1620,7 @@ pub fn hook_router(state: HookState) -> Router {
             post(handle_hook_batch).route_layer(from_fn(repair_hook_json)),
         )
         .route("/handoff", get(handle_handoff))
+        .route("/hook/attach/poll", post(handle_attach_poll))
         .route("/brief", get(handle_brief))
         .route("/recap", get(crate::recap::handle_recap))
         .with_state(Arc::new(state))
@@ -2785,6 +2790,70 @@ pub struct HandoffQuery {
     /// marker, the project differs from the session's own and this session was
     /// not already briefed in it.
     pub project_change: Option<String>,
+    /// `[workstream] attach_direct_launches` opt-in (#2113): a truthy value on
+    /// a SessionStart with no `managed_run` id lets a directly launched session
+    /// join a managed workstream using only its hooks. Paired with `ws_select`,
+    /// `ws_idle`, `ws_repo_fp`, `ws_worktree_fp`. Claude Code only for now.
+    pub ws_attach: Option<String>,
+    /// Which workstream a hook attach targets (`newest` / `new` / name).
+    pub ws_select: Option<String>,
+    /// Idle lease seconds for a hook attach, clamped server-side.
+    pub ws_idle: Option<String>,
+    /// Repository fingerprint the host hook computed for this checkout, required
+    /// to key the attached workstream. The server has no checkout of its own, so
+    /// attach fails closed unless the host forwards a well-formed sha256 here.
+    pub ws_repo_fp: Option<String>,
+    /// Worktree fingerprint the host hook computed for this checkout. Same
+    /// contract as `ws_repo_fp`.
+    pub ws_worktree_fp: Option<String>,
+}
+
+impl HandoffQuery {
+    /// The hook-driven attach request on this SessionStart, with the host-side
+    /// repository fingerprints, or `None` when the project did not opt in or the
+    /// fingerprints are missing/malformed (fail closed — the server never
+    /// derives them). Never returns a request for a non-Claude agent or when
+    /// `claim=0` suppresses destructive session-start claims.
+    fn workstream_attach(&self, agent: AgentKind) -> Option<HookAttachRequest> {
+        if agent != AgentKind::ClaudeCode || crate::payload::query_flag_falsy(self.claim.as_deref())
+        {
+            return None;
+        }
+        let params = crate::payload::AttachParams::parse(
+            self.ws_attach.as_deref(),
+            self.ws_select.as_deref(),
+            self.ws_idle.as_deref(),
+        )?;
+        let repo_fingerprint = accept_fingerprint(self.ws_repo_fp.as_deref())?;
+        let worktree_fingerprint = accept_fingerprint(self.ws_worktree_fp.as_deref())?;
+        Some(HookAttachRequest {
+            params,
+            repo_fingerprint,
+            worktree_fingerprint,
+        })
+    }
+}
+
+/// A validated hook-driven attach request: the parsed marker intent plus the
+/// host-computed repository fingerprints needed to key the workstream (#2113).
+#[derive(Debug, Clone)]
+struct HookAttachRequest {
+    params: crate::payload::AttachParams,
+    repo_fingerprint: String,
+    worktree_fingerprint: String,
+}
+
+/// Accept a forwarded repository/worktree fingerprint only when it is a lowercase
+/// hex sha256 (64 hex chars) — the exact shape `inspect_repository_fingerprints`
+/// produces. Anything else is a malformed or hostile value and attach fails
+/// closed rather than keying a workstream off attacker-chosen bytes.
+pub(crate) fn accept_fingerprint(value: Option<&str>) -> Option<String> {
+    let value = value?.trim();
+    (value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+    .then(|| value.to_string())
 }
 
 impl HandoffQuery {
@@ -2940,17 +3009,26 @@ async fn fetch_and_accept_handoff_at_for_caller(
     // authorize the request's repository before interpreting the run id: a
     // shared Codex daemon may carry a terminal id from another checkout, and
     // recovery must select only inside the current, authorized boundary.
-    let managed =
-        match fetch_managed_context(state, &query, agent, ws, proj, actor.as_ref()).await? {
-            // A managed startup we cannot bind to a single eligible run must not
-            // fall through to the legacy project-wide handoff/recovery path and
-            // consume an unrelated task's baton. Refuse the whole start before any
-            // read, claim or pointer publish; the handoff stays open for an
-            // explicit `memory_handoff_accept` (#2194).
-            ManagedStartup::Unresolved => return Err(ManagedStartupRefused.into()),
-            ManagedStartup::Resolved(context) => Some(context),
-            ManagedStartup::Absent => None,
-        };
+    let managed = match fetch_managed_context(
+        state,
+        &query,
+        agent,
+        ws,
+        proj,
+        actor.as_ref(),
+        caller,
+    )
+    .await?
+    {
+        // A managed startup we cannot bind to a single eligible run must not
+        // fall through to the legacy project-wide handoff/recovery path and
+        // consume an unrelated task's baton. Refuse the whole start before any
+        // read, claim or pointer publish; the handoff stays open for an
+        // explicit `memory_handoff_accept` (#2194).
+        ManagedStartup::Unresolved => return Err(ManagedStartupRefused.into()),
+        ManagedStartup::Resolved(context) => Some(context),
+        ManagedStartup::Absent => None,
+    };
     // Session-start handoff delivery is a foreground action. Publish it so
     // static MCP callers resolve to the directory that is opening now. The
     // query carries no recall preference; the main capture path publishes
@@ -4066,8 +4144,24 @@ async fn fetch_managed_context(
     workspace_id: WorkspaceId,
     project_id: ProjectId,
     actor: Option<&IdentityKey>,
+    caller: ai_memory_store::ScopeCaller,
 ) -> anyhow::Result<ManagedStartup> {
     let Some(raw_run_id) = query.managed_run.as_deref() else {
+        // No wrapper run id. A directly launched session may still opt into a
+        // managed workstream through its hooks (#2113); the attach path derives
+        // the run from the native session id and the host-forwarded fingerprints.
+        if let Some(attach) = query.workstream_attach(agent) {
+            return fetch_attached_context(
+                state,
+                query,
+                agent,
+                (workspace_id, project_id),
+                actor,
+                caller,
+                attach,
+            )
+            .await;
+        }
         return Ok(ManagedStartup::Absent);
     };
     let Ok(run_id) = ManagedRunId::from_str(raw_run_id) else {
@@ -4180,6 +4274,398 @@ async fn fetch_managed_context(
         run_id: selected_run_id,
         markdown: rendered,
     }))
+}
+
+/// Open or resume a hook-driven managed-workstream attach for a directly
+/// launched session (#2113), and render its start packet.
+///
+/// A re-delivered SessionStart is idempotent: when this native session already
+/// owns an active attached run in its own scope, the lease is renewed and that
+/// run's (still-undelivered) context is returned, never a second run. Only a
+/// genuinely new session opens a run, keyed by the host-forwarded fingerprints,
+/// and never steals another session's live workstream lease — a busy `newest`
+/// falls back to a fresh workstream instead.
+fn query_names_reserved_scope(query: &HandoffQuery) -> bool {
+    if query
+        .project
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(ai_memory_core::profile::is_reserved_scope_project)
+    {
+        return true;
+    }
+    query.project.is_none()
+        && query
+            .cwd
+            .as_deref()
+            .and_then(|cwd| std::path::Path::new(cwd).file_name())
+            .and_then(|name| name.to_str())
+            .is_some_and(ai_memory_core::profile::is_reserved_scope_project)
+}
+
+async fn fetch_attached_context(
+    state: &HookState,
+    query: &HandoffQuery,
+    agent: AgentKind,
+    (workspace_id, project_id): (WorkspaceId, ProjectId),
+    actor: Option<&IdentityKey>,
+    caller: ai_memory_store::ScopeCaller,
+    attach: HookAttachRequest,
+) -> anyhow::Result<ManagedStartup> {
+    if query_names_reserved_scope(query) {
+        warn!("hook attach refused on reserved scope");
+        return Ok(ManagedStartup::Absent);
+    }
+    if let Err(error) = crate::grants::authorize_resolved(
+        &state.reader,
+        Some((workspace_id, project_id)),
+        caller,
+        ai_memory_store::ProjectAccess::Write,
+    )
+    .await
+    {
+        warn!(error = %error, "hook attach refused without project write authorization");
+        return Ok(ManagedStartup::Absent);
+    }
+    let Some(native_session_id) = query
+        .session_id
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        warn!("hook attach SessionStart has no native session id");
+        return Ok(ManagedStartup::Absent);
+    };
+    let native_identity =
+        match ai_memory_core::NativeSessionIdentity::parse(native_session_id, &state.sanitizer) {
+            Ok(id) => id.into_string(),
+            Err(_) => {
+                warn!("hook attach SessionStart native identity is UNKNOWN; attach refused");
+                return Ok(ManagedStartup::Absent);
+            }
+        };
+    let Some(cwd) = query
+        .cwd
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        warn!("hook attach SessionStart has no checkout cwd");
+        return Ok(ManagedStartup::Absent);
+    };
+    let owner_user = crate::workstream::managed_run_owner_stamp(
+        &state.reader,
+        actor,
+        state.trusted_proxy_identity,
+    )
+    .await?;
+    let idle_micros = attach.params.lease_idle_secs.saturating_mul(1_000_000);
+
+    // Idempotent re-delivery: a native session already attached in this scope
+    // renews its own lease and returns that run's context. The owner+scope
+    // filter in `renew_attached_lease` fails a foreign operator closed.
+    if let Some(renewed) = state
+        .writer
+        .renew_attached_lease(
+            workspace_id,
+            project_id,
+            agent,
+            native_identity.clone(),
+            owner_user.clone(),
+            idle_micros,
+        )
+        .await?
+    {
+        return attached_run_packet(state, renewed.run_id, agent, false).await;
+    }
+
+    // Fresh attach. The run is created with the wrapper's 90s bootstrap lease,
+    // the native session is linked, then the lease is extended to the project's
+    // idle budget in the same way every later event will renew it.
+    let lease_owner = format!("hook-attach:{}", short_id(&native_identity));
+    let generated_name = attach_workstream_name(&native_identity);
+    let selection = match &attach.params.select {
+        crate::payload::AttachSelect::New => {
+            ai_memory_store::WorkstreamSelection::New(generated_name.clone())
+        }
+        crate::payload::AttachSelect::Named(name) => {
+            ai_memory_store::WorkstreamSelection::Named(name.clone())
+        }
+        crate::payload::AttachSelect::Newest => ai_memory_store::WorkstreamSelection::Current,
+    };
+    let make_input = |selection| ai_memory_store::PrepareWorkstreamRun {
+        workspace_id,
+        project_id,
+        scope_by_id: false,
+        repo_fingerprint: attach.repo_fingerprint.clone(),
+        worktree_fingerprint: attach.worktree_fingerprint.clone(),
+        cwd: cwd.to_owned(),
+        agent,
+        automatic_harness: false,
+        available_agents: Vec::new(),
+        selection,
+        lease_owner: lease_owner.clone(),
+    };
+    let mut busy_fallback = false;
+    let prepared = match state
+        .writer
+        .prepare_workstream_run_owned(make_input(selection), owner_user.clone())
+        .await
+    {
+        Ok(prepared) => prepared,
+        // `newest` must never steal a live workstream lease held by a parallel
+        // session: fall back to a fresh workstream (the baton stays owned, #16).
+        Err(ai_memory_store::StoreError::WorkstreamBusy(_))
+            if matches!(attach.params.select, crate::payload::AttachSelect::Newest) =>
+        {
+            busy_fallback = true;
+            open_fresh_attach_workstream(state, make_input, &generated_name, owner_user.clone())
+                .await?
+        }
+        // A named workstream that does not exist yet is created, matching
+        // `run --new NAME` by-name semantics.
+        Err(ai_memory_store::StoreError::NotFound(_))
+            if matches!(attach.params.select, crate::payload::AttachSelect::Named(_)) =>
+        {
+            let name = match &attach.params.select {
+                crate::payload::AttachSelect::Named(name) => name.clone(),
+                _ => unreachable!("guarded by the matches! above"),
+            };
+            match state
+                .writer
+                .prepare_workstream_run_owned(
+                    make_input(ai_memory_store::WorkstreamSelection::New(name.clone())),
+                    owner_user.clone(),
+                )
+                .await
+            {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    warn!(error = %error, "hook attach could not create named workstream");
+                    return Ok(ManagedStartup::Absent);
+                }
+            }
+        }
+        Err(error) => {
+            warn!(error = %error, "hook attach could not open a run");
+            return Ok(ManagedStartup::Absent);
+        }
+    };
+
+    let linked = state
+        .writer
+        .link_or_adopt_managed_run_session(ai_memory_store::LinkOrAdoptManagedRunSession {
+            supplied_run_id: prepared.run_id,
+            workspace_id,
+            project_id,
+            cwd: cwd.to_owned(),
+            agent,
+            native_session_id: native_identity.clone(),
+            owner_user: owner_user.clone(),
+        })
+        .await?;
+    if !matches!(linked, ai_memory_store::ManagedRunSessionLink::Exact(_)) {
+        warn!(run = %prepared.run_id, link = ?linked, "hook attach could not link its native session");
+        return Ok(ManagedStartup::Absent);
+    }
+    // Extend the bootstrap lease to the project's idle budget.
+    state
+        .writer
+        .renew_attached_lease(
+            workspace_id,
+            project_id,
+            agent,
+            native_identity,
+            owner_user,
+            idle_micros,
+        )
+        .await?;
+    attached_run_packet(state, prepared.run_id, agent, busy_fallback).await
+}
+
+/// Create a fresh attach workstream when `newest` found the current one busy.
+/// A name collision (a prior run of this same session that never linked) is
+/// resolved by selecting that existing workstream rather than failing.
+async fn open_fresh_attach_workstream(
+    state: &HookState,
+    make_input: impl Fn(ai_memory_store::WorkstreamSelection) -> ai_memory_store::PrepareWorkstreamRun,
+    generated_name: &str,
+    owner_user: Option<String>,
+) -> anyhow::Result<ai_memory_store::PreparedWorkstreamRun> {
+    match state
+        .writer
+        .prepare_workstream_run_owned(
+            make_input(ai_memory_store::WorkstreamSelection::New(
+                generated_name.to_owned(),
+            )),
+            owner_user.clone(),
+        )
+        .await
+    {
+        Ok(prepared) => Ok(prepared),
+        Err(ai_memory_store::StoreError::Duplicate(_)) => Ok(state
+            .writer
+            .prepare_workstream_run_owned(
+                make_input(ai_memory_store::WorkstreamSelection::Named(
+                    generated_name.to_owned(),
+                )),
+                owner_user,
+            )
+            .await?),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// A shape-valid, per-session workstream name for an auto-created attach
+/// (`select = "new"`, or a `newest` no-steal fallback). Derived from the native
+/// session id so two sessions never collide and a retry of one reuses its name.
+fn attach_workstream_name(native_session_id: &str) -> String {
+    let token: String = native_session_id
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(16)
+        .collect();
+    if token.is_empty() {
+        "attach".to_string()
+    } else {
+        format!("attach-{token}")
+    }
+}
+
+/// Render the start packet for an attached run, or [`ManagedStartup::Absent`]
+/// when its context was already delivered or the run is no longer active.
+async fn attached_run_packet(
+    state: &HookState,
+    run_id: ManagedRunId,
+    agent: AgentKind,
+    busy_fallback: bool,
+) -> anyhow::Result<ManagedStartup> {
+    let Some(context) = state.reader.managed_run_context(run_id, 256).await? else {
+        return Ok(ManagedStartup::Absent);
+    };
+    if context.agent != agent || context.context_delivered {
+        return Ok(ManagedStartup::Absent);
+    }
+    let rendered = render_managed_context(
+        &context.events,
+        &context.workstream_name,
+        context.workstream_id,
+        context.sync_after,
+        context.previous_native_session.as_ref(),
+    );
+    let notice = busy_fallback.then(|| {
+        format!(
+            "> **ai-memory: managed workstream `{}` opened** — the newest workstream for this checkout is held by another active session, so this session started in its own workstream instead of stealing that lease.\n",
+            context.workstream_name,
+        )
+    });
+    let markdown = match (notice, rendered) {
+        (Some(notice), Some(body)) => Some(format!("{notice}\n{body}")),
+        (Some(notice), None) => Some(notice),
+        (None, body) => body,
+    };
+    Ok(ManagedStartup::Resolved(PendingManagedContext {
+        run_id,
+        markdown,
+    }))
+}
+
+/// `POST /hook/attach/poll`: inspect and renew the hook-attached managed run
+/// for a directly launched Claude session (#2113).
+///
+/// Enforces the exact same `ProjectAccess::Write` and `ScopeCaller` boundary as
+/// `fetch_attached_context` on `SessionStart` (`403` on forbidden project or
+/// reserved-scope access), returning [`ai_memory_core::PollAttachedSessionResponse`].
+async fn handle_attach_poll(
+    State(state): State<Arc<HookState>>,
+    Query(query): Query<HandoffQuery>,
+    actor_ext: Option<axum::Extension<ai_memory_core::ActorContext>>,
+    level_ext: Option<axum::Extension<ai_memory_core::AuthLevel>>,
+    viewer_ext: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
+) -> Response {
+    let level = level_ext.map_or(ai_memory_core::AuthLevel::Anonymous, |ext| ext.0);
+    if let Err(failure) = level.authorize(ai_memory_core::Capability::NormalWrite, true) {
+        let status = if failure.is_authentication_required() {
+            StatusCode::UNAUTHORIZED
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        return (status, failure.message()).into_response();
+    }
+    let actor = actor_identity(actor_ext);
+    let caller = ai_memory_store::ScopeCaller::from_auth(
+        Some(level),
+        viewer_ext.map(|axum::Extension(viewer)| viewer),
+    );
+    match poll_attached_session_for_caller(&state, &query, actor.as_ref(), caller).await {
+        Ok(response) => Json(response).into_response(),
+        Err(error) => match error.downcast_ref::<ai_memory_store::ScopeResolutionError>() {
+            Some(refusal) if refusal.is_forbidden() => {
+                (StatusCode::FORBIDDEN, refusal.to_string()).into_response()
+            }
+            _ => {
+                warn!(error = %error, "hook attach poll failed");
+                Json(ai_memory_core::PollAttachedSessionResponse::unattached()).into_response()
+            }
+        },
+    }
+}
+
+async fn poll_attached_session_for_caller(
+    state: &HookState,
+    query: &HandoffQuery,
+    actor: Option<&IdentityKey>,
+    caller: ai_memory_store::ScopeCaller,
+) -> anyhow::Result<ai_memory_core::PollAttachedSessionResponse> {
+    if query_names_reserved_scope(query) {
+        return Err(ai_memory_store::ScopeResolutionError::Forbidden(
+            ai_memory_store::GLOBAL_SCOPE_WRITE_FORBIDDEN.to_owned(),
+        )
+        .into());
+    }
+    let agent = query.agent.as_deref().map_or(AgentKind::Other, parse_agent);
+    let (ws, proj) =
+        resolve_authorized_startup_scope_for_caller(state, query, actor, caller).await?;
+    crate::grants::authorize_resolved(
+        &state.reader,
+        Some((ws, proj)),
+        caller,
+        ai_memory_store::ProjectAccess::Write,
+    )
+    .await?;
+    let Some(attach) = query.workstream_attach(agent) else {
+        return Ok(ai_memory_core::PollAttachedSessionResponse::unattached());
+    };
+    let Some(raw_session) = query
+        .session_id
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        return Ok(ai_memory_core::PollAttachedSessionResponse::unattached());
+    };
+    let Ok(native_identity) =
+        ai_memory_core::NativeSessionIdentity::parse(raw_session, &state.sanitizer)
+    else {
+        return Ok(ai_memory_core::PollAttachedSessionResponse::unattached());
+    };
+    let owner_user = crate::workstream::managed_run_owner_stamp(
+        &state.reader,
+        actor,
+        state.trusted_proxy_identity,
+    )
+    .await?;
+    let response = state
+        .writer
+        .poll_attached_session(ai_memory_store::PollAttachedSession {
+            workspace_id: ws,
+            project_id: proj,
+            repo_fingerprint: attach.repo_fingerprint,
+            worktree_fingerprint: attach.worktree_fingerprint,
+            agent,
+            native_session_id: native_identity.into_string(),
+            owner_user,
+            lease_micros: attach.params.lease_idle_secs.saturating_mul(1_000_000),
+        })
+        .await?;
+    Ok(response)
 }
 
 /// The `[briefing]` brief the query opted into, or `None`. `budget_ceiling`
@@ -6234,6 +6720,9 @@ fn durable_body(event: HookEvent, excerpt: Option<&str>, sanitizer: &Sanitizer) 
         return String::new();
     };
     let cap = durable_body_cap(event);
+    if event == HookEvent::UserPrompt {
+        return durable_prompt_body(excerpt, cap, sanitizer);
+    }
     let window_limit = cap.saturating_add(DURABLE_BODY_SCRUB_OVERLAP_BYTES);
     let window = if excerpt.len() <= window_limit || sanitizer.has_extra_patterns() {
         excerpt
@@ -6241,6 +6730,34 @@ fn durable_body(event: HookEvent, excerpt: Option<&str>, sanitizer: &Sanitizer) 
         &excerpt[..excerpt.floor_char_boundary(window_limit)]
     };
     truncate_utf8_bytes(&sanitizer.scrub(window), cap)
+}
+
+/// [`durable_body`] for a user prompt: keep its beginning AND its ending, so a
+/// correction at the end of a long prompt survives. Native hooks already make
+/// this selection before they spool (#2342), but script hooks, generated
+/// plugins, the relay and direct posts send the prompt whole, and a
+/// prefix-only cut here dropped their endings.
+///
+/// The scrub stays bounded the way #2452 bounds it for other events: a prompt
+/// longer than two windows of `cap + DURABLE_BODY_SCRUB_OVERLAP_BYTES` is
+/// scrubbed as its first and last window only, and the middle the cut drops
+/// anyway is never read. Each kept end lies at least the overlap inside its
+/// window, so a secret straddling the cut is still matched whole. Operator
+/// `extra_patterns` scrub the full prompt, as they do for every event.
+fn durable_prompt_body(excerpt: &str, cap: usize, sanitizer: &Sanitizer) -> String {
+    let window_limit = cap.saturating_add(DURABLE_BODY_SCRUB_OVERLAP_BYTES);
+    if excerpt.len() <= window_limit.saturating_mul(2) || sanitizer.has_extra_patterns() {
+        return truncate_utf8_bytes_head_tail(&sanitizer.scrub(excerpt), cap);
+    }
+    let head = &excerpt[..excerpt.floor_char_boundary(window_limit)];
+    let tail = &excerpt[excerpt.ceil_char_boundary(excerpt.len() - window_limit)..];
+    let skipped = excerpt.len() - head.len() - tail.len();
+    truncate_utf8_bytes_head_tail_around(
+        &sanitizer.scrub(head),
+        skipped,
+        &sanitizer.scrub(tail),
+        cap,
+    )
 }
 
 async fn process_authorized(
@@ -6670,8 +7187,9 @@ async fn process_authorized(
 
     // `AI_MEMORY_RUN_ID` is invocation-scoped. A valid active run links the
     // native session and switches only this hook invocation to managed
-    // workstream semantics; direct harness launches keep the legacy path.
-    let managed = env.managed_run.is_some();
+    // workstream semantics; direct harness launches keep the legacy path unless
+    // hook-driven workstream attach (#2113) owns a live run for this session.
+    let mut managed = env.managed_run.is_some();
     let managed_run = env.managed_run.as_deref().and_then(|raw| {
         ManagedRunId::from_str(raw)
             .map_err(|error| {
@@ -6782,6 +7300,42 @@ async fn process_authorized(
                 event = ?env.event,
                 "hook event outside its managed run's project or operator; link refused"
             );
+        }
+    } else if managed_run.is_none()
+        && env.agent == AgentKind::ClaudeCode
+        && let Some(attach) = &env.attach
+        && let Some(native_session_id) = env.session_id.as_deref().and_then(|value| {
+            ai_memory_core::NativeSessionIdentity::parse(value, &state.sanitizer).ok()
+        })
+    {
+        if env.event == HookEvent::SessionEnd {
+            if state
+                .writer
+                .release_attached_lease(
+                    ws,
+                    proj,
+                    env.agent,
+                    native_session_id.into_string(),
+                    owner_stamp.clone(),
+                )
+                .await?
+            {
+                managed = true;
+            }
+        } else if state
+            .writer
+            .renew_attached_lease(
+                ws,
+                proj,
+                env.agent,
+                native_session_id.into_string(),
+                owner_stamp.clone(),
+                attach.lease_idle_secs.saturating_mul(1_000_000),
+            )
+            .await?
+            .is_some()
+        {
+            managed = true;
         }
     }
     if publishable_scope {
@@ -6962,12 +7516,18 @@ async fn process_authorized(
         && !body_is_subagent(env.agent, &env.raw);
     if matches!(env.event, HookEvent::SessionEnd)
         || turn_checkpoint
-        || (env.agent == AgentKind::Pi && env.event == HookEvent::Stop)
+        || (env.event == HookEvent::Stop
+            && matches!(
+                env.agent,
+                AgentKind::Pi | AgentKind::OpenCode | AgentKind::AntigravityCli
+            ))
     {
         // Cumulative snapshots are independent of summary/handoff creation.
-        // Pi reports at agent_end too, while the session is still open.
-        // Admission above already pins the session identity and scope; maxima
-        // in the writer make repeated or out-of-order reports idempotent.
+        // Pi, OpenCode and Antigravity CLI report at Stop too, while the
+        // session is still open (including managed runs and non-checkpoint
+        // stops). Admission above already pins the session identity and scope;
+        // maxima in the writer make repeated or out-of-order reports
+        // idempotent.
         if let Some(usage) = parse_reported_session_usage(&env.raw, session_id)
             && let Err(e) = state.writer.upsert_session_usage(usage).await
         {
@@ -7383,10 +7943,11 @@ const MAX_REPORTED_SESSION_TOKENS: u64 = 1_000_000_000;
 const MAX_REPORTED_MODEL_BYTES: usize = 64;
 
 /// Parse the optional `_ai_memory_usage` snapshot from a native session-end
-/// hook or a Pi stop/session-end (see `ai-memory-cli`). Every field is
-/// optional and defaults to 0/`None` — a malformed number, an object with no
-/// usable fields at all, or the key's absence all read as "nothing to
-/// record" (`None`), never as a zeroed report that would clobber a real one.
+/// hook or a Pi/OpenCode/Antigravity CLI stop/session-end (see `ai-memory-cli`).
+/// Every field is optional and defaults to 0/`None` — a malformed number, an
+/// object with no usable fields at all, or the key's absence all read as
+/// "nothing to record" (`None`), never as a zeroed report that would clobber a
+/// real one.
 fn parse_reported_session_usage(
     raw: &serde_json::Value,
     session_id: SessionId,
@@ -8143,6 +8704,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         }
     }
 
@@ -24166,6 +24728,7 @@ pub(crate) mod tests {
                     identity_src: None,
                     identity_style: None,
                     aliases: None,
+                    ..Default::default()
                 }),
                 Some(axum::Extension(ai_memory_core::ActorContext {
                     issuer: Some("https://idp.example".into()),
@@ -24800,6 +25363,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         };
         let state = Arc::new(state);
         let session_start = |viewer: Option<ai_memory_core::UserId>| {
@@ -24897,6 +25461,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         };
 
         let state = Arc::new(state);
@@ -25013,6 +25578,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         };
         let (status, body) = read_handoff_response(
             handle_handoff(
@@ -25216,6 +25782,7 @@ pub(crate) mod tests {
                     identity_src: None,
                     identity_style: None,
                     aliases: None,
+                    ..Default::default()
                 }),
                 None,
                 None,
@@ -26730,6 +27297,7 @@ pub(crate) mod tests {
                 identity_src: None,
                 identity_style: None,
                 aliases: None,
+                ..Default::default()
             },
             None,
             Vec::new(),
@@ -26822,6 +27390,7 @@ pub(crate) mod tests {
                 identity_src: None,
                 identity_style: None,
                 aliases: None,
+                ..Default::default()
             },
             None,
             Vec::new(),
@@ -26905,6 +27474,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         };
         let empty_sid = "empty-native-session";
         let rendered = fetch_and_accept_handoff(&state, query(empty_sid), None, Vec::new(), None)
@@ -27071,6 +27641,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         };
         let rendered = fetch_and_accept_handoff(&state, query.clone(), None, Vec::new(), None)
             .await
@@ -27113,6 +27684,451 @@ pub(crate) mod tests {
                 .is_none(),
             "the combined handoff and managed packet must be delivered only once"
         );
+    }
+
+    // ── #2113: hook-driven managed-workstream attach (SessionStart branch) ──
+
+    /// Build a Claude SessionStart handoff query that opts into hook attach, with
+    /// valid host-side fingerprints. `repo`/`tree` are the forwarded sha256s.
+    fn attach_query(
+        cwd: &str,
+        session_id: &str,
+        select: Option<&str>,
+        repo: &str,
+        tree: &str,
+    ) -> HandoffQuery {
+        HandoffQuery {
+            agent: Some("claude-code".into()),
+            cwd: Some(cwd.into()),
+            workspace: Some("default".into()),
+            project: Some("scratch".into()),
+            session_id: Some(session_id.into()),
+            ws_attach: Some("1".into()),
+            ws_select: select.map(Into::into),
+            ws_idle: Some("900".into()),
+            ws_repo_fp: Some(repo.into()),
+            ws_worktree_fp: Some(tree.into()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn hook_attach_opens_and_links_a_workstream_for_a_direct_launch() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        let repo = "a".repeat(64);
+        let tree = "b".repeat(64);
+        let min_expiry = Timestamp::now().as_microsecond() + 900 * 1_000_000;
+
+        // No managed_run id (a direct launch), but the marker opted in: a brand
+        // new managed run is created and the native session linked to it.
+        let _ = fetch_and_accept_handoff(
+            &state,
+            attach_query(&cwd, "claude-fresh", Some("newest"), &repo, &tree),
+            None,
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let active = state
+            .reader
+            .active_managed_run_native_session_ids()
+            .await
+            .unwrap();
+        assert_eq!(
+            active,
+            vec!["claude-fresh".to_string()],
+            "a hook attach must open and link exactly one managed run"
+        );
+        let (context_delivered, expiry) = state
+            .reader
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT context_delivered, lease_expires_at FROM managed_runs \
+                     WHERE native_session_id = 'claude-fresh'",
+                    [],
+                    |row| Ok((row.get::<_, bool>(0)?, row.get::<_, i64>(1)?)),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert!(context_delivered);
+        assert!(
+            expiry >= min_expiry,
+            "accepting startup context shortened the configured 900-second idle lease"
+        );
+    }
+
+    #[tokio::test]
+    async fn hook_attach_is_idempotent_across_redelivery() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        let repo = "c".repeat(64);
+        let tree = "d".repeat(64);
+
+        for _ in 0..3 {
+            let _ = fetch_and_accept_handoff(
+                &state,
+                attach_query(&cwd, "claude-dup", Some("newest"), &repo, &tree),
+                None,
+                Vec::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+
+        let active = state
+            .reader
+            .active_managed_run_native_session_ids()
+            .await
+            .unwrap();
+        assert_eq!(
+            active,
+            vec!["claude-dup".to_string()],
+            "a re-delivered SessionStart must renew, never fork a second run"
+        );
+    }
+
+    #[tokio::test]
+    async fn hook_attach_without_fingerprints_does_not_attach() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let cwd = tmp.path().to_string_lossy().into_owned();
+
+        // Opted in, but the host forwarded no (or malformed) fingerprints. The
+        // server cannot key a workstream and must fail closed — no run.
+        let mut query = attach_query(&cwd, "claude-nofp", Some("newest"), "", "");
+        query.ws_repo_fp = None;
+        query.ws_worktree_fp = Some("NOT-A-SHA".into());
+        let _ = fetch_and_accept_handoff(&state, query, None, Vec::new(), None)
+            .await
+            .unwrap();
+
+        assert!(
+            state
+                .reader
+                .active_managed_run_native_session_ids()
+                .await
+                .unwrap()
+                .is_empty(),
+            "attach must fail closed without well-formed host fingerprints"
+        );
+    }
+
+    #[tokio::test]
+    async fn hook_attach_refuses_a_non_claude_agent() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        let repo = "e".repeat(64);
+        let tree = "f".repeat(64);
+
+        let mut query = attach_query(&cwd, "codex-nope", Some("newest"), &repo, &tree);
+        query.agent = Some("codex".into());
+        let _ = fetch_and_accept_handoff(&state, query, None, Vec::new(), None)
+            .await
+            .unwrap();
+
+        assert!(
+            state
+                .reader
+                .active_managed_run_native_session_ids()
+                .await
+                .unwrap()
+                .is_empty(),
+            "hook attach is Claude-only for now; a non-Claude agent must not attach"
+        );
+    }
+
+    #[tokio::test]
+    async fn hook_attach_newest_never_steals_a_busy_workstream() {
+        use ai_memory_store::{PrepareWorkstreamRun, WorkstreamSelection};
+
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        let repo = "1".repeat(64);
+        let tree = "2".repeat(64);
+
+        // A parallel session already holds the current workstream for this exact
+        // checkout, with a live lease.
+        let busy = state
+            .writer
+            .prepare_workstream_run(PrepareWorkstreamRun {
+                scope_by_id: false,
+                workspace_id: state.workspace_id,
+                project_id: state.project_id,
+                repo_fingerprint: repo.clone(),
+                worktree_fingerprint: tree.clone(),
+                cwd: cwd.clone(),
+                agent: AgentKind::ClaudeCode,
+                automatic_harness: false,
+                available_agents: Vec::new(),
+                selection: WorkstreamSelection::Current,
+                lease_owner: "busy:1".into(),
+            })
+            .await
+            .unwrap();
+
+        // `newest` finds the current workstream busy and must open a fresh one
+        // rather than steal the live lease (#16: batons are owned), surfacing a
+        // startup notice naming the fresh workstream.
+        let startup = fetch_and_accept_handoff(
+            &state,
+            attach_query(&cwd, "claude-newest", Some("newest"), &repo, &tree),
+            None,
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("busy fallback emits startup notice");
+        assert!(
+            startup.contains("attach-claudenewest"),
+            "startup notice must name the fresh fallback workstream: {startup}"
+        );
+
+        let attached = state
+            .reader
+            .managed_run_status(busy.run_id)
+            .await
+            .unwrap()
+            .expect("the busy run must still exist");
+        assert_eq!(
+            attached.state, "active",
+            "the pre-existing live lease must not be stolen by a hook attach"
+        );
+        let active = state
+            .reader
+            .active_managed_run_native_session_ids()
+            .await
+            .unwrap();
+        assert_eq!(
+            active,
+            vec!["claude-newest".to_string()],
+            "the attach must link its own fresh workstream, leaving the busy one untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn hook_attach_enforces_write_grants_and_refuses_proxy_reserved_scopes() {
+        use ai_memory_core::{
+            ActorContext, AttachedSessionState, AuthLevel, AuthorizedViewer, NewUser,
+            PollAttachedSessionResponse, UserRole,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        let repo = "7".repeat(64);
+        let tree = "8".repeat(64);
+
+        // 1. Default-off: without `ws_attach=1`, a direct launch opens zero runs.
+        let mut default_off = attach_query(&cwd, "claude-plain", None, &repo, &tree);
+        default_off.ws_attach = None;
+        let _ = fetch_and_accept_handoff(&state, default_off, None, Vec::new(), None)
+            .await
+            .unwrap();
+        assert!(
+            state
+                .reader
+                .active_managed_run_native_session_ids()
+                .await
+                .unwrap()
+                .is_empty(),
+            "direct launch without ws_attach must open zero managed runs"
+        );
+
+        // 2. Restricted project: Read-only viewer cannot attach via GET /handoff
+        // or poll via POST /hook/attach/poll; Write-granted viewer succeeds.
+        state
+            .writer
+            .set_access_mode(state.project_id, ai_memory_store::AccessMode::Restricted)
+            .await
+            .unwrap();
+        let make_user = |name: &'static str, level: ai_memory_store::GrantLevel| {
+            let writer = state.writer.clone();
+            let project_id = state.project_id;
+            async move {
+                let user = writer
+                    .create_human_user(
+                        NewUser {
+                            username: name.into(),
+                            name: None,
+                            email: None,
+                        },
+                        UserRole::User,
+                        None,
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                writer
+                    .grant_memory(user, project_id, level, None)
+                    .await
+                    .unwrap();
+                user
+            }
+        };
+        let reader_user = make_user("attach-reader", ai_memory_store::GrantLevel::Read).await;
+        let writer_user = make_user("attach-writer", ai_memory_store::GrantLevel::Write).await;
+        let state = Arc::new(state);
+
+        let reader_actor = ActorContext {
+            user: Some("attach-reader".into()),
+            ..Default::default()
+        };
+        let (status, _) = read_handoff_response(
+            handle_handoff(
+                State(state.clone()),
+                Query(attach_query(
+                    &cwd,
+                    "claude-reader",
+                    Some("newest"),
+                    &repo,
+                    &tree,
+                )),
+                Some(axum::Extension(reader_actor.clone())),
+                Some(axum::Extension(AuthLevel::User)),
+                Some(axum::Extension(AuthorizedViewer(reader_user))),
+                HeaderMap::new(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            state
+                .reader
+                .active_managed_run_native_session_ids()
+                .await
+                .unwrap()
+                .is_empty(),
+            "a Read-only viewer on a restricted project must never open a managed run"
+        );
+
+        let poll_resp = handle_attach_poll(
+            State(state.clone()),
+            Query(attach_query(
+                &cwd,
+                "claude-reader",
+                Some("newest"),
+                &repo,
+                &tree,
+            )),
+            Some(axum::Extension(reader_actor)),
+            Some(axum::Extension(AuthLevel::User)),
+            Some(axum::Extension(AuthorizedViewer(reader_user))),
+        )
+        .await;
+        assert_eq!(
+            poll_resp.status(),
+            StatusCode::FORBIDDEN,
+            "POST /hook/attach/poll must refuse a Read-only viewer with 403"
+        );
+
+        // 3. `ScopeCaller::ProxyUser` (`AuthLevel::User` without `AuthorizedViewer`)
+        // cannot attach or poll in reserved `_global` or `_profile` scopes.
+        let proxy_actor = ActorContext {
+            user: Some("proxy-alice".into()),
+            ..Default::default()
+        };
+        for reserved in ["_global", "_profile"] {
+            let mut q = attach_query(&cwd, "claude-proxy", Some("newest"), &repo, &tree);
+            q.project = Some(reserved.into());
+            let _ = handle_handoff(
+                State(state.clone()),
+                Query(q.clone()),
+                Some(axum::Extension(proxy_actor.clone())),
+                Some(axum::Extension(AuthLevel::User)),
+                None,
+                HeaderMap::new(),
+            )
+            .await;
+            let poll_resp = handle_attach_poll(
+                State(state.clone()),
+                Query(q),
+                Some(axum::Extension(proxy_actor.clone())),
+                Some(axum::Extension(AuthLevel::User)),
+                None,
+            )
+            .await;
+            assert_eq!(
+                poll_resp.status(),
+                StatusCode::FORBIDDEN,
+                "ProxyUser must be refused on reserved scope {reserved}"
+            );
+        }
+        assert!(
+            state
+                .reader
+                .active_managed_run_native_session_ids()
+                .await
+                .unwrap()
+                .is_empty(),
+            "ProxyUser reserved-scope attempts must open zero managed runs"
+        );
+
+        // 4. Positive control (bite check): Write-granted viewer attaches and polls Active.
+        let writer_actor = ActorContext {
+            user: Some("attach-writer".into()),
+            ..Default::default()
+        };
+        let (status, _) = read_handoff_response(
+            handle_handoff(
+                State(state.clone()),
+                Query(attach_query(
+                    &cwd,
+                    "claude-writer",
+                    Some("newest"),
+                    &repo,
+                    &tree,
+                )),
+                Some(axum::Extension(writer_actor.clone())),
+                Some(axum::Extension(AuthLevel::User)),
+                Some(axum::Extension(AuthorizedViewer(writer_user))),
+                HeaderMap::new(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            state
+                .reader
+                .active_managed_run_native_session_ids()
+                .await
+                .unwrap(),
+            vec!["claude-writer".to_string()],
+            "a Write-granted viewer must attach cleanly"
+        );
+
+        let poll_resp = handle_attach_poll(
+            State(state.clone()),
+            Query(attach_query(
+                &cwd,
+                "claude-writer",
+                Some("newest"),
+                &repo,
+                &tree,
+            )),
+            Some(axum::Extension(writer_actor)),
+            Some(axum::Extension(AuthLevel::User)),
+            Some(axum::Extension(AuthorizedViewer(writer_user))),
+        )
+        .await;
+        assert_eq!(poll_resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(poll_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let parsed: PollAttachedSessionResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed.state, AttachedSessionState::Active);
+        assert!(parsed.run_id.is_some());
     }
 
     fn brief_page(
@@ -27200,6 +28216,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         };
 
         let named = ai_memory_core::ActorContext {
@@ -27292,6 +28309,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         };
 
         let rendered =
@@ -28005,6 +29023,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         };
 
         // Non-truthy opt-in: no handoff pending, nothing to inject.
@@ -28179,6 +29198,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         };
 
         let rendered =
@@ -29042,6 +30062,7 @@ pub(crate) mod tests {
                 identity_src: None,
                 identity_style: None,
                 aliases: None,
+                ..Default::default()
             },
             None,
             Vec::new(),
@@ -30381,6 +31402,120 @@ pub(crate) mod tests {
         assert!(body.ends_with('…'));
     }
 
+    /// A user prompt over the cap keeps its beginning and its ending, the
+    /// selection native hooks make before they spool (#2342), so the server
+    /// stores the same thing for clients that send the prompt whole. Control:
+    /// a tool excerpt stays prefix-only.
+    #[test]
+    fn durable_body_keeps_both_ends_of_a_long_prompt() {
+        let sanitizer = Sanitizer::builtin();
+        let cap = crate::payload::USER_PROMPT_EXCERPT_MAX_BYTES;
+        let prompt = format!(
+            "update the parser {} FINAL_CORRECTION: only touch the lexer",
+            "a".repeat(20_000)
+        );
+        let body = durable_body(HookEvent::UserPrompt, Some(&prompt), &sanitizer);
+        assert!(body.starts_with("update the parser"), "{body:.80}");
+        assert!(
+            body.ends_with("FINAL_CORRECTION: only touch the lexer"),
+            "the ending of the prompt was dropped"
+        );
+        assert!(body.contains("...[truncated "), "no omitted-bytes marker");
+        assert!(body.len() <= cap, "body exceeded the cap: {}", body.len());
+
+        let tool = format!("tool: Read\n---\n{} TOOL_END", "b".repeat(5_000));
+        let body = durable_body(HookEvent::PostToolUse, Some(&tool), &sanitizer);
+        assert!(!body.contains("TOOL_END"), "tool excerpts stay prefix-only");
+        assert!(body.ends_with('…'));
+    }
+
+    /// A multi-MiB prompt keeps both ends without scrubbing the middle: the
+    /// #2452 bound holds, and the marker still counts every byte left out.
+    #[test]
+    fn durable_body_bounds_the_scrub_of_a_multi_mb_prompt() {
+        let sanitizer = Sanitizer::builtin();
+        let cap = crate::payload::USER_PROMPT_EXCERPT_MAX_BYTES;
+        // Backslashes make `Sanitizer::scrub` build its shadow view too.
+        let prompt = format!("START {} FINAL", "a\\b".repeat(2 * 1024 * 1024));
+        let start = std::time::Instant::now();
+        let body = durable_body(HookEvent::UserPrompt, Some(&prompt), &sanitizer);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "durable_body took {elapsed:?} on a multi-MiB prompt"
+        );
+        assert!(body.starts_with("START "));
+        assert!(body.ends_with(" FINAL"));
+        assert!(body.len() <= cap, "body exceeded the cap: {}", body.len());
+        assert_eq!(body, truncate_utf8_bytes_head_tail(&prompt, cap));
+    }
+
+    /// Adversarial: a prompt is scrubbed before its ends are cut, so a secret
+    /// straddling the cut of either kept end is matched whole. Covers a prompt
+    /// scrubbed whole and one scrubbed as two windows; a window that did not
+    /// reach past the kept tail by the overlap would leave a fragment too
+    /// short to match.
+    #[test]
+    fn durable_body_redacts_a_secret_straddling_either_kept_end_of_a_long_prompt() {
+        let sanitizer = Sanitizer::builtin();
+        let cap = crate::payload::USER_PROMPT_EXCERPT_MAX_BYTES;
+        let half = (cap - 48) / 2;
+        let secret = format!(" ghp_{} ", "Q7".repeat(20));
+        for total in [40_000_usize, 400_000] {
+            let mut prompt = "log line ".repeat(total / 9);
+            // One secret across the head cut, one across the tail cut.
+            prompt.replace_range(half - 10..half - 10 + secret.len(), &secret);
+            let tail_cut = prompt.len() - half;
+            prompt.replace_range(tail_cut - 10..tail_cut - 10 + secret.len(), &secret);
+            let body = durable_body(HookEvent::UserPrompt, Some(&prompt), &sanitizer);
+            assert!(
+                !body.contains("ghp_") && !body.contains("Q7Q7Q7"),
+                "a secret fragment survived the cut of a {total}-byte prompt: {body:?}"
+            );
+            assert!(
+                body.matches("[REDACTED:github_token]").count() >= 1,
+                "the sanitizer never matched the secret in a {total}-byte prompt"
+            );
+            assert!(body.len() <= cap);
+        }
+    }
+
+    /// End to end: a long prompt from a generated plugin (Pi), which posts the
+    /// prompt whole, is stored with its ending.
+    #[tokio::test]
+    async fn a_long_prompt_from_a_generated_plugin_keeps_its_ending() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let sid = SessionId::new();
+        let env = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "user-prompt".into(),
+                agent: Some("pi".into()),
+                ..Default::default()
+            },
+            serde_json::json!({
+                "session_id": sid.to_string(),
+                "cwd": "/repo",
+                "prompt": format!(
+                    "update the parser {} FINAL_CORRECTION: only touch the lexer",
+                    "a".repeat(20_000)
+                ),
+            }),
+        );
+        process(&state, env, None, Vec::new()).await.unwrap();
+        let observations = state.reader.observations_for_session(sid).await.unwrap();
+        let body = &observations
+            .iter()
+            .find(|o| o.kind == ObservationKind::UserPrompt)
+            .expect("user-prompt observation was recorded")
+            .body;
+        assert!(body.starts_with("update the parser"));
+        assert!(
+            body.ends_with("FINAL_CORRECTION: only touch the lexer"),
+            "the stored prompt lost its ending"
+        );
+    }
+
     /// Regression for #2452: a multi-MiB `PostToolUse` `tool_response` must
     /// finish `durable_body` and ingest well under 1s instead of running every
     /// sanitizer regex and shadow-view pass over megabytes that are immediately
@@ -31433,12 +32568,16 @@ pub(crate) mod tests {
         );
     }
 
+    /// An oversized prompt is stored and indexed within the cap: its head and
+    /// its ending are kept, the selection native hooks make (#2342), and the
+    /// omitted middle is neither stored nor searchable.
     #[tokio::test]
     async fn oversized_prompt_is_bounded_in_storage_and_fts() {
-        const TAIL_SENTINEL: &str = "PROMPT_TAIL_MUST_NOT_BE_INDEXED_249";
+        const MIDDLE_SENTINEL: &str = "PROMPT_MIDDLE_MUST_NOT_BE_INDEXED_249";
         let tmp = TempDir::new().unwrap();
         let state = make_state(&tmp).await;
         let session_id = "bounded-prompt";
+        let filler = "x".repeat(crate::payload::USER_PROMPT_EXCERPT_MAX_BYTES);
         process(
             &state,
             HookEnvelope::from_query_and_body(
@@ -31451,8 +32590,7 @@ pub(crate) mod tests {
                     "session_id": session_id,
                     "cwd": "/repo",
                     "prompt": format!(
-                        "PROMPT_HEAD_IS_INDEXED {} {TAIL_SENTINEL}",
-                        "x".repeat(crate::payload::USER_PROMPT_EXCERPT_MAX_BYTES)
+                        "PROMPT_HEAD_IS_INDEXED {filler} {MIDDLE_SENTINEL} {filler} PROMPT_TAIL_IS_INDEXED"
                     )
                 }),
             ),
@@ -31476,35 +32614,26 @@ pub(crate) mod tests {
             .find(|observation| observation.kind == ObservationKind::UserPrompt)
             .expect("prompt observation");
         assert!(prompt.body.len() <= ai_memory_core::OBSERVATION_BODY_MAX_BYTES);
-        assert!(prompt.body.ends_with('…'));
-        assert!(!prompt.body.contains(TAIL_SENTINEL));
-        assert!(
-            state
+        assert!(prompt.body.contains("...[truncated "));
+        assert!(!prompt.body.contains(MIDDLE_SENTINEL));
+        for (term, expected) in [
+            (MIDDLE_SENTINEL, 0),
+            ("PROMPT_HEAD_IS_INDEXED", 1),
+            ("PROMPT_TAIL_IS_INDEXED", 1),
+        ] {
+            let found = state
                 .reader
                 .search_observations_for_project(
                     prompt.workspace_id,
                     prompt.project_id,
-                    TAIL_SENTINEL.into(),
+                    term.into(),
                     10,
                 )
                 .await
                 .unwrap()
-                .is_empty()
-        );
-        assert_eq!(
-            state
-                .reader
-                .search_observations_for_project(
-                    prompt.workspace_id,
-                    prompt.project_id,
-                    "PROMPT_HEAD_IS_INDEXED".into(),
-                    10,
-                )
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
+                .len();
+            assert_eq!(found, expected, "{term}");
+        }
     }
 
     #[test]
@@ -33239,6 +34368,212 @@ pub(crate) mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn opencode_and_antigravity_stop_and_session_end_persist_usage_idempotently() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let read_usage = |sid: SessionId| {
+            let state = state.clone();
+            async move {
+                state
+                    .reader
+                    .session_summary_scoped(
+                        state.workspace_id,
+                        state.project_id,
+                        sid,
+                        ai_memory_core::OwnerFilter::Any,
+                    )
+                    .await
+                    .unwrap()
+                    .and_then(|summary| summary.usage)
+            }
+        };
+
+        // 1. OpenCode non-checkpoint Stop (managed run + subagent) persists
+        //    cumulative `_ai_memory_usage` idempotently without ending session.
+        let opencode_stop = |session: &str, input: u64, output: u64, managed: bool| {
+            HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: "stop".into(),
+                    agent: Some("opencode2".into()),
+                    managed_run: managed.then(|| ManagedRunId::new().to_string()),
+                    ..Default::default()
+                },
+                serde_json::json!({
+                    "sessionID": session,
+                    "turn_checkpoint": false,
+                    "agent_id": "parent-session",
+                    "_ai_memory_usage": {
+                        "input_tokens": input,
+                        "output_tokens": output,
+                        "cache_read_tokens": 25,
+                        "cache_write_tokens": 10,
+                        "model": "claude-sonnet-4"
+                    }
+                }),
+            )
+        };
+        process(
+            &state,
+            opencode_stop("oc-managed", 120, 40, true),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        // Replay with identical or smaller values must not inflate or lower totals.
+        process(
+            &state,
+            opencode_stop("oc-managed", 80, 10, true),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let oc_sid = SessionId::from_native("oc-managed");
+        let oc_usage = read_usage(oc_sid)
+            .await
+            .expect("OpenCode managed Stop must persist usage");
+        assert_eq!(oc_usage.input_tokens, 120);
+        assert_eq!(oc_usage.output_tokens, 40);
+        assert_eq!(oc_usage.cache_read_tokens, 25);
+        assert_eq!(oc_usage.cache_write_tokens, 10);
+        assert_eq!(oc_usage.model.as_deref(), Some("claude-sonnet-4"));
+        let oc_session = state
+            .reader
+            .session_summary_scoped(
+                state.workspace_id,
+                state.project_id,
+                oc_sid,
+                ai_memory_core::OwnerFilter::Any,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            oc_session.ended_at.is_none(),
+            "an OpenCode Stop must not end the session"
+        );
+
+        // SessionEnd with higher counters updates monotonically.
+        let oc_end = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "session-end".into(),
+                agent: Some("opencode2".into()),
+                ..Default::default()
+            },
+            serde_json::json!({
+                "sessionID": "oc-managed",
+                "agent_id": "parent-session",
+                "_ai_memory_usage": {
+                    "input_tokens": 200,
+                    "output_tokens": 75,
+                    "cache_read_tokens": 25,
+                    "cache_write_tokens": 10,
+                    "model": "claude-sonnet-4"
+                }
+            }),
+        );
+        process(&state, oc_end, None, Vec::new()).await.unwrap();
+        let oc_usage_after = read_usage(oc_sid).await.unwrap();
+        assert_eq!(oc_usage_after.input_tokens, 200);
+        assert_eq!(oc_usage_after.output_tokens, 75);
+
+        // 2. OpenCode `_ai_memory_usage_calls` deduplicates by call_id on Stop.
+        let oc_calls_stop = |input: u64, output: u64| {
+            HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: "stop".into(),
+                    agent: Some("opencode2".into()),
+                    ..Default::default()
+                },
+                serde_json::json!({
+                    "sessionID": "oc-calls",
+                    "turn_checkpoint": true,
+                    "_ai_memory_usage_calls": [{
+                        "call_id": "msg_001",
+                        "input_tokens": input,
+                        "output_tokens": output,
+                        "cache_write_tokens": 5,
+                        "cache_read_tokens": 30,
+                        "model": "claude-sonnet-4"
+                    }]
+                }),
+            )
+        };
+        process(&state, oc_calls_stop(100, 20), None, Vec::new())
+            .await
+            .unwrap();
+        process(&state, oc_calls_stop(100, 50), None, Vec::new())
+            .await
+            .unwrap();
+        let oc_calls_usage = read_usage(SessionId::from_native("oc-calls"))
+            .await
+            .expect("OpenCode usage calls must roll up into session_usage");
+        assert_eq!(oc_calls_usage.input_tokens, 100);
+        assert_eq!(oc_calls_usage.output_tokens, 50);
+        assert_eq!(oc_calls_usage.cache_read_tokens, 30);
+        assert_eq!(oc_calls_usage.cache_write_tokens, 5);
+
+        // 3. Antigravity CLI non-checkpoint Stop (e.g. fullyIdle=false or
+        //    managed run) and SessionEnd persist `_ai_memory_usage` idempotently.
+        let agy_stop = |input: u64, output: u64| {
+            HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: "stop".into(),
+                    agent: Some("antigravity-cli".into()),
+                    managed_run: Some(ManagedRunId::new().to_string()),
+                    ..Default::default()
+                },
+                serde_json::json!({
+                    "conversationId": "agy-conv-1",
+                    "fullyIdle": false,
+                    "terminationReason": "CANCELLED",
+                    "_ai_memory_usage": {
+                        "input_tokens": input,
+                        "output_tokens": output,
+                        "cache_write_tokens": 0,
+                        "cache_read_tokens": 0,
+                        "model": "Gemini 3.8 Flash"
+                    }
+                }),
+            )
+        };
+        process(&state, agy_stop(500, 150), None, Vec::new())
+            .await
+            .unwrap();
+        process(&state, agy_stop(400, 100), None, Vec::new())
+            .await
+            .unwrap();
+        let agy_sid = SessionId::from_native("agy-conv-1");
+        let agy_usage = read_usage(agy_sid)
+            .await
+            .expect("Antigravity non-checkpoint Stop must persist usage");
+        assert_eq!(agy_usage.input_tokens, 500);
+        assert_eq!(agy_usage.output_tokens, 150);
+        assert_eq!(agy_usage.model.as_deref(), Some("Gemini 3.8 Flash"));
+
+        let agy_end = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "session-end".into(),
+                agent: Some("antigravity-cli".into()),
+                ..Default::default()
+            },
+            serde_json::json!({
+                "conversationId": "agy-conv-1",
+                "_ai_memory_usage": {
+                    "input_tokens": 750,
+                    "output_tokens": 225,
+                    "model": "Gemini 3.8 Flash"
+                }
+            }),
+        );
+        process(&state, agy_end, None, Vec::new()).await.unwrap();
+        let agy_usage_after = read_usage(agy_sid).await.unwrap();
+        assert_eq!(agy_usage_after.input_tokens, 750);
+        assert_eq!(agy_usage_after.output_tokens, 225);
+    }
+
     /// Token-cost visibility: the native hook splices this object
     /// into a session-end body (see `ai-memory-cli`'s `hook.rs`). Every
     /// field is optional and untrusted client input, so parsing must be
@@ -33538,7 +34873,8 @@ pub(crate) mod tests {
                             AgentKind::ClaudeCode,
                             state.workspace_id,
                             state.project_id,
-                            None
+                            None,
+                            ai_memory_store::ScopeCaller::from(None),
                         )
                         .await
                         .unwrap(),
@@ -33620,6 +34956,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         }
     }
 

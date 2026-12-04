@@ -30,6 +30,37 @@ fn read_repo(path: &str) -> String {
         .replace("\r\n", "\n")
 }
 
+#[test]
+fn setup_agent_rejects_a_bundle_without_hook_scripts() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("bundle");
+    let agent_source = source.join("claude-code");
+    std::fs::create_dir_all(&agent_source).unwrap();
+    std::fs::write(agent_source.join("README.md"), "No hook scripts here.").unwrap();
+
+    for (language, message) in [
+        ("en", "No hook scripts found in"),
+        ("pt-BR", "Nenhum script de hook encontrado em"),
+    ] {
+        let destination = temp.path().join(language);
+        let output = super::e2e_support::hermetic(env!("CARGO_BIN_EXE_ai-memory"))
+            .arg("--data-dir")
+            .arg(temp.path().join("data"))
+            .args(["--language", language, "setup-agent", "--source"])
+            .arg(&source)
+            .arg("--to")
+            .arg(&destination)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "{stderr}");
+        assert!(stderr.contains("claude-code"), "{stderr}");
+        assert!(!destination.exists());
+    }
+}
+
 // Unix-only alongside run_wrapper_on_fake_macos below — these helpers'
 // former Git Bash arms existed to run the wrapper test on Windows, which
 // the fake-uname executable-bit limitation rules out anyway.
@@ -1054,6 +1085,21 @@ fn posix_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
     assert!(recorded.contains("--to\n/host-archive/dry.tar.gz"));
     assert!(!recorded.contains("AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS"));
 
+    // Previewing an archive in a yet-to-be-created directory can still list assets.
+    let preview_path = "./new/snapshot.tar.gz";
+    let (out, recorded) = run_case(
+        &["backup-agents", "--dry-run", "--to", preview_path],
+        "empty",
+    );
+    assert!(
+        out.status.success(),
+        "backup-agents preview rejected a missing output parent: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(recorded.contains("--to\n./new/snapshot.tar.gz"));
+    assert!(!recorded.contains(":/host-archive"));
+    assert!(!work_sub.join("new").exists());
+
     // 3. Intentional /data container path stays untouched and skips host check.
     let (out, recorded) = run_case(&["backup", "--to", "/data/snap.tar.gz"], "unshared");
     assert!(
@@ -1239,6 +1285,48 @@ fn powershell_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
     assert!(recorded.contains("AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS=1"));
     assert!(!work_dir.path().join("empty-local.tar.gz").exists());
 
+    let home = Command::new(ps)
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n[Console]::Write($HOME)",
+        ])
+        .output()
+        .unwrap();
+    assert!(home.status.success(), "{home:?}");
+    let home = String::from_utf8(home.stdout).unwrap();
+    let home_archive_dir = tempfile::tempdir_in(home).unwrap();
+    let archive = home_archive_dir.path().join("snapshot.tar.gz");
+    std::fs::write(&archive, b"backup fixture").unwrap();
+    let container_archive = format!(
+        "/host-home/{}/snapshot.tar.gz",
+        home_archive_dir
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+    );
+    let (out, recorded) = run_ps1(
+        &["backup", &format!("--to={}", archive.display())],
+        "unshared",
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        recorded.contains(&format!("--to={container_archive}")),
+        "{recorded}"
+    );
+    assert!(!recorded.contains("/host-archive"), "{recorded}");
+
+    let (out, recorded) = run_ps1(
+        &["restore", "--from", &archive.to_string_lossy()],
+        "unshared",
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(recorded.contains(&container_archive), "{recorded}");
+    assert!(!recorded.contains("/host-archive"), "{recorded}");
+
     let (out, recorded) = run_ps1(&["backup", "--to", &empty.to_string_lossy()], "exit-42");
     assert_eq!(out.status.code(), Some(42));
     assert!(!recorded.contains("AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS"));
@@ -1278,6 +1366,26 @@ fn powershell_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
         recorded.contains(":/host-archive:ro") && recorded.contains("/host-archive/snap.tar.gz"),
         "PowerShell restore must mount /host-archive:ro; got {recorded}"
     );
+
+    let preview_parent = ext_tmp.path().join("new");
+    let preview = preview_parent.join("snapshot.tar.gz");
+    let preview_path = preview.to_string_lossy();
+    let (out, recorded) = run_ps1(
+        &["backup-agents", "--dry-run", "--to", &preview_path],
+        "empty",
+    );
+    assert!(
+        out.status.success(),
+        "PowerShell backup-agents preview rejected a missing output parent: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(recorded.contains(preview_path.as_ref()));
+    assert!(!recorded.contains(":/host-archive"));
+    assert!(!preview_parent.exists());
+
+    let (out, recorded) = run_ps1(&["backup-agents", "--to", &preview_path], "empty");
+    assert!(!out.status.success());
+    assert!(recorded.is_empty());
 }
 
 #[test]
@@ -2060,7 +2168,7 @@ fn powershell_wrapper_trims_paths_with_single_character_separators() {
 
     assert_eq!(
         wrapper.matches(r"TrimEnd([char[]]@('/', '\'))").count(),
-        2,
+        4,
         "PowerShell TrimEnd arguments must contain individual characters"
     );
     assert!(
